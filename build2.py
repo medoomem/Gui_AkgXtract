@@ -18,6 +18,8 @@ import hashlib
 import json
 import math
 import os
+import re
+import urllib.parse
 import shutil
 import signal
 import struct
@@ -220,6 +222,146 @@ def make_archive_id(url: str, total_size: int, extra: str = "") -> str:
     base_url = url.split("?", 1)[0].split("#", 1)[0]
     raw = f"{base_url}|{total_size}|{extra}".encode("utf-8", errors="replace")
     return hashlib.sha1(raw).hexdigest()[:20]
+
+
+_RUN_META = {
+    "url_base": "",
+    "orig_url_base": "",
+    "archive_name": "",
+    "output_dir": "",
+}
+
+_WIN_RESERVED = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+_ARCHIVE_EXTS = (
+    ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst",
+    ".tgz", ".tbz2", ".txz", ".tzst",
+    ".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz", ".zst",
+)
+
+
+def _base_url(url: str) -> str:
+    return (url or "").split("?", 1)[0].split("#", 1)[0].strip()
+
+
+def _norm_dir(p: Path) -> str:
+    return os.path.normcase(_strip_win_prefix(str(p.resolve())))
+
+
+def get_resume_dir() -> Path:
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        d = Path(base) / "AkgXtract" / "resumes"
+    else:
+        xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+        d = Path(xdg) / "akgxtract" / "resumes"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def get_resume_path(archive_id: str) -> Path:
+    return get_resume_dir() / f"{archive_id}.json"
+
+
+def prune_old_resumes(max_age_days: int = 30) -> None:
+    try:
+        cutoff = time.time() - (max_age_days * 86400)
+        for p in get_resume_dir().glob("*.json"):
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _parse_cd_filename(cd_header: str) -> str:
+    if not cd_header:
+        return ""
+    m = re.search(r"filename\*\s*=\s*[^']*''([^;]+)", cd_header, re.IGNORECASE)
+    if m:
+        val = urllib.parse.unquote(m.group(1).strip().strip('"'))
+        if val:
+            return val
+    m = re.search(r'filename\s*=\s*"([^"]+)"', cd_header, re.IGNORECASE)
+    if m:
+        return urllib.parse.unquote_plus(m.group(1).strip())
+    m = re.search(r"filename\s*=\s*([^;]+)", cd_header, re.IGNORECASE)
+    if m:
+        return urllib.parse.unquote_plus(m.group(1).strip().strip('"'))
+    return ""
+
+
+_DOMAIN_TLD_RE = re.compile(
+    r"(?<=[A-Za-z0-9]{2})\.(?:com|net|org|io|gg|to|cc|tv|me|info|site|xyz|club|biz|ru|uk|de|fr|pw|pro|online|store|top)$",
+    re.IGNORECASE,
+)
+
+
+def _strip_archive_ext(filename: str) -> str:
+    name = filename.strip()
+    while True:
+        prev = name
+        m = re.match(r"^(.*?)\.part\d+\.rar$", name, re.IGNORECASE)
+        if m and m.group(1).strip():
+            name = m.group(1).strip()
+            continue
+        low = name.lower()
+        for ext in _ARCHIVE_EXTS:
+            if low.endswith(ext) and len(name) > len(ext):
+                name = name[:-len(ext)].strip()
+                break
+        else:
+            cleaned = _DOMAIN_TLD_RE.sub("", name).strip()
+            if cleaned:
+                name = cleaned
+        if name == prev:
+            break
+    return name
+
+def _sanitize_folder_name(name: str) -> str:
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)
+    s = re.sub(r"(?<!\d)\.|\.(?!\d)", " ", s)
+    s = re.sub(r"\s+", " ", s).strip(" .")
+    if not s:
+        return ""
+    if s.upper().split(".", 1)[0] in _WIN_RESERVED:
+        s = f"_{s}"
+    return s[:120].strip(" .")
+
+
+def extract_archive_name(url: str, cd_header: str = "", orig_url: str = "") -> str:
+    raw = _parse_cd_filename(cd_header)
+    if not raw:
+        for u in (url, orig_url):
+            if not u:
+                continue
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(u).query)
+            rcd = qs.get("response-content-disposition", [])
+            if rcd:
+                raw = _parse_cd_filename(rcd[0])
+                if raw:
+                    break
+    if not raw:
+        for u in (url, orig_url):
+            if not u:
+                continue
+            base = urllib.parse.unquote(urllib.parse.urlparse(u).path.rsplit("/", 1)[-1])
+            low = base.lower()
+            if any(low.endswith(ext) for ext in _ARCHIVE_EXTS):
+                raw = base
+                break
+    if raw:
+        cleaned = _sanitize_folder_name(_strip_archive_ext(raw))
+        if cleaned:
+            return cleaned
+    short = make_archive_id(url, 0, "name")[:8]
+    return f"archive_{short}"
 
 
 def box(title: str, rows: list, width: int = 48) -> None:
@@ -547,13 +689,16 @@ class RarCheckpointTracker:
 def probe_remote(url: str) -> dict:
     info = {
         "url": url,
+        "orig_url": url,
         "type": "unknown",
         "size": 0,
         "supports_range": False,
         "sfx_base": 0,
+        "name": "",
     }
     ct_hdr = ""
     cd_hdr = ""
+    cd_raw = ""
     sess = get_thread_session()
     try:
         r = sess.get(
@@ -584,8 +729,10 @@ def probe_remote(url: str) -> dict:
         finally:
             r.close()
 
+        cd_raw = r.headers.get("Content-Disposition", "") or ""
         ct_hdr = (r.headers.get("Content-Type", "") or "").lower()
-        cd_hdr = (r.headers.get("Content-Disposition", "") or "").lower()
+        cd_hdr = cd_raw.lower()
+        info["name"] = extract_archive_name(info["url"], cd_raw, url)
 
         if chunk[:6] == b"7z\xbc\xaf\x27\x1c":
             info["type"] = "7z"
@@ -624,6 +771,8 @@ def probe_remote(url: str) -> dict:
     except Exception:
         pass
 
+    if not info["name"]:
+        info["name"] = extract_archive_name(info["url"], cd_raw, url)
     url_l = info["url"].lower().split("?", 1)[0]
     if url_l.endswith(".zip"):
         info["type"] = "zip"
@@ -634,7 +783,6 @@ def probe_remote(url: str) -> dict:
     elif ".tar" in url_l or url_l.endswith((".tgz", ".tbz2", ".txz", ".gz", ".bz2", ".xz", ".zst")):
         info["type"] = "tar"
     return info
-
 
 # ─── High-Speed Parallel Sliding-Window Stream Reader ─────────────────────────
 
@@ -941,7 +1089,7 @@ class ParallelRangeStream:
 
 # ─── Resume Checkpoint Helpers ────────────────────────────────────────────────
 
-def load_resume(resume_file: Path, expected_id: str):
+def load_resume(resume_file: Path, expected_id: str, output_dir: Path = None):
     if not resume_file.exists():
         return None
     try:
@@ -951,6 +1099,12 @@ def load_resume(resume_file: Path, expected_id: str):
         data = json.loads(raw)
         if data.get("archive_id") and data.get("archive_id") != expected_id:
             return None
+        if output_dir is not None:
+            saved_out = data.get("output_dir", "")
+            if not saved_out:
+                return None
+            if _norm_dir(Path(saved_out)) != _norm_dir(output_dir):
+                return None
         return data
     except Exception:
         return None
@@ -958,12 +1112,17 @@ def load_resume(resume_file: Path, expected_id: str):
 
 def save_resume(resume_file: Path, payload: dict) -> None:
     try:
+        merged = dict(payload)
+        merged.setdefault("updated_at", int(time.time()))
+        for k, v in _RUN_META.items():
+            if v:
+                merged.setdefault(k, v)
+        resume_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = resume_file.with_suffix(resume_file.suffix + ".tmp")
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        tmp.write_text(json.dumps(merged, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, resume_file)
     except Exception:
         pass
-
 
 # ─── Smooth Telemetry Emitter Thread ──────────────────────────────────────────
 
@@ -1055,7 +1214,6 @@ def extract_zip_index_stream(probe: dict, output_dir: Path, skip_existing: bool,
     url = probe["url"]
     compressed_total = probe["size"]
     supports_range = probe["supports_range"]
-    resume_file = output_dir / ".akg_resume"
 
     eff_w = workers if (supports_range and compressed_total > 1024 * 1024) else 1
     if not _JSON_MODE and not quiet:
@@ -1083,6 +1241,7 @@ def extract_zip_index_stream(probe: dict, output_dir: Path, skip_existing: bool,
     files_to_get = [e for e in entries if not e.filename.endswith("/")]
     total_uncompressed = sum(e.file_size for e in files_to_get)
     archive_id = make_archive_id(url, compressed_total, str(len(files_to_get)))
+    resume_file = get_resume_path(archive_id)
     emit_json({"type": "index", "files": len(files_to_get), "uncompressed": total_uncompressed})
 
     start_entry_idx = 0
@@ -1091,10 +1250,10 @@ def extract_zip_index_stream(probe: dict, output_dir: Path, skip_existing: bool,
     files_done = 0
 
     if skip_existing:
-        saved = load_resume(resume_file, archive_id)
+        saved = load_resume(resume_file, archive_id, output_dir)
         if saved and saved.get("type") == "zip":
             if saved.get("complete"):
-                log_msg("[*] Archive was already fully extracted according to .akg_resume.", "ok", quiet)
+                log_msg("[*] Archive was already fully extracted according to saved resume state.", "ok", quiet)
                 start_entry_idx = len(entries)
                 start_offset = compressed_total
                 total_bytes_uncompressed = saved.get("extracted_bytes", total_uncompressed)
@@ -1402,8 +1561,8 @@ def extract_bsdtar_stream(probe: dict, output_dir: Path, bsdtar: str,
     sfx_base = probe.get("sfx_base", 0)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    resume_file = output_dir / ".akg_resume"
     archive_id = make_archive_id(url, compressed_total, archive_type)
+    resume_file = get_resume_path(archive_id)
 
     start_offset = 0
     resuming = False
@@ -1413,7 +1572,7 @@ def extract_bsdtar_stream(probe: dict, output_dir: Path, bsdtar: str,
     files_prev = 0
 
     if is_rar and skip_existing and supports_range and rar_fmt:
-        saved = load_resume(resume_file, archive_id)
+        saved = load_resume(resume_file, archive_id, output_dir)
         if saved and saved.get("type") in ("rar4", "rar5"):
             off = int(saved.get("next_offset", 0))
             if 0 < off < (compressed_total or off + 1):
@@ -1974,7 +2133,6 @@ def extract_7z_stream(probe: dict, output_dir: Path, skip_existing: bool,
         sys.exit(1)
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    resume_file = output_dir / ".akg_resume"
     eff_w = workers if compressed_total > 1024 * 1024 else 1
 
     if not _JSON_MODE and not quiet:
@@ -2098,6 +2256,7 @@ def extract_7z_stream(probe: dict, output_dir: Path, skip_existing: bool,
             return
 
         archive_id = make_archive_id(url, compressed_total, f"7z:{len(file_entries)}")
+        resume_file = get_resume_path(archive_id)
         t0 = time.monotonic()
         meter = LiveByteMeter(start_offset=0, total_size=compressed_total)
         rf.enable_parallel(eff_w, meter, max_retries)
@@ -2245,6 +2404,7 @@ def main() -> None:
     p.add_argument("--retry", metavar="N", type=int, default=8, help="Max retries per chunk (default: 8)")
     p.add_argument("--force-zip", action="store_true", help="Force ZIP mode even if not detected")
     p.add_argument("--force-stream", action="store_true", help="Force bsdtar raw stream pipe even for ZIP")
+    p.add_argument("--subfolder", action="store_true", help="Always extract into a subfolder named after the archive")
     p.add_argument("--quiet", "-q", action="store_true", help="Suppress progress output")
     p.add_argument("--json-progress", action="store_true", help="Emit JSONL events for PyWebView UI")
 
@@ -2258,13 +2418,29 @@ def main() -> None:
     elif not args.quiet:
         print(BANNER)
 
-    output_dir = Path(args.output_dir).resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
+    prune_old_resumes(30)
+    base_dir = Path(args.output_dir).resolve()
 
     log_msg("[*] Probing remote archive...", "info", args.quiet)
     probe = probe_remote(args.url)
     if args.force_zip:
         probe["type"] = "zip"
+
+    archive_name = probe.get("name") or extract_archive_name(probe["url"], "", args.url)
+    if args.subfolder and not args.info:
+        output_dir = base_dir / archive_name
+        output_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        output_dir = base_dir
+        if not args.info:
+            output_dir.mkdir(parents=True, exist_ok=True)
+
+    _RUN_META.update({
+        "url_base": _base_url(probe["url"]),
+        "orig_url_base": _base_url(args.url),
+        "archive_name": archive_name,
+        "output_dir": _strip_win_prefix(str(output_dir.resolve())),
+    })
 
     eff_w = workers if (probe["supports_range"] and probe["size"] > 1024 * 1024) else 1
     emit_json({
@@ -2274,7 +2450,11 @@ def main() -> None:
         "range": probe["supports_range"],
         "workers": eff_w,
         "url": probe["url"],
+        "name": archive_name,
+        "target_dir": str(output_dir),
     })
+    if args.subfolder and not args.info:
+        log_msg(f"[*] Target folder: {output_dir}", "info", args.quiet)
     if not _JSON_MODE and not args.quiet:
         print(f"  Type    : {probe['type'].upper()}")
         print(f"  Range   : {'YES (parallel ' + str(eff_w) + 'x)' if probe['supports_range'] else 'NO (single stream)'}", flush=True)

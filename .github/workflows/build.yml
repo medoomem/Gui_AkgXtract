@@ -183,7 +183,7 @@ jobs:
           $tagVersion = if ($env:GITHUB_REF -like "refs/tags/*") {
               $env:GITHUB_REF_NAME.TrimStart('v')
           } else {
-              "3.0.0"
+              "3.1.0"
           }
           Write-Host "Building installer version: $tagVersion"
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DMyAppVersion="$tagVersion" script.iss

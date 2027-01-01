@@ -33,6 +33,25 @@ _WNDPROC_REFS = {}
 _ORIG_PROCS = {}
 
 
+def get_resume_dir() -> Path:
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "AkgXtract" / "resumes"
+    xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(xdg) / "akgxtract" / "resumes"
+
+
+def _base_url(url: str) -> str:
+    return (url or "").split("?", 1)[0].split("#", 1)[0].strip().lower()
+
+
+def _norm_dir_str(path_str: str) -> str:
+    if not path_str:
+        return ""
+    s = path_str[4:] if path_str.startswith("\\\\?\\") else path_str
+    return os.path.normcase(os.path.abspath(s))
+
+
 def auto_workers() -> int:
     return max(4, min(12, (os.cpu_count() or 2) * 2))
 
@@ -263,6 +282,53 @@ def _win_read_clipboard() -> str:
         user32.CloseClipboard()
 
 
+def _win_write_clipboard(text: str) -> bool:
+    if sys.platform != "win32":
+        return False
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 0x0002
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.restype = ctypes.c_int
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = ctypes.c_int
+    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    user32.CloseClipboard.argtypes = []
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+
+    data = (text or "").encode("utf-16-le") + b"\x00\x00"
+    if not user32.OpenClipboard(None):
+        return False
+    hmem = None
+    try:
+        user32.EmptyClipboard()
+        hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+        if not hmem:
+            return False
+        ptr = kernel32.GlobalLock(hmem)
+        if not ptr:
+            kernel32.GlobalFree(hmem)
+            return False
+        try:
+            ctypes.memmove(ptr, data, len(data))
+        finally:
+            kernel32.GlobalUnlock(hmem)
+        if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
+            kernel32.GlobalFree(hmem)
+            return False
+        hmem = None
+        return True
+    finally:
+        user32.CloseClipboard()
+
+
 class BridgeAPI:
     """JS-API exposed as window.pywebview.api. Keep internal attrs prefixed with '_'."""
 
@@ -296,23 +362,44 @@ class BridgeAPI:
             "has_backend": os.path.exists(self._exe),
             "default_out": str(Path.home() / "Downloads" / "AkgXtract"),
             "is_windows": sys.platform == "win32",
+            "resume_dir": str(get_resume_dir()),
         }
 
-    def check_resume(self, out_dir: str) -> dict:
+    def check_resume(self, out_dir: str, url: str = "") -> dict:
         try:
-            p = Path(out_dir) / ".akg_resume"
-            if not p.exists():
+            rdir = get_resume_dir()
+            if not rdir.exists():
                 return {"exists": False}
-            data = json.loads(p.read_text(encoding="utf-8"))
-            if data.get("complete"):
+            url_b = _base_url(url)
+            if not url_b:
                 return {"exists": False}
-            return {
-                "exists": True,
-                "type": str(data.get("type", "")).upper(),
-                "next_offset": int(data.get("next_offset", 0)),
-                "files": int(data.get("files_done", data.get("files_seen", 0))),
-                "total_size": int(data.get("total_size", 0)),
-            }
+            base_out = _norm_dir_str(out_dir)
+            files = sorted(rdir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True)
+            for p in files:
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    if data.get("complete"):
+                        continue
+                    ub = _base_url(str(data.get("url_base", "")))
+                    ob = _base_url(str(data.get("orig_url_base", "")))
+                    if url_b not in (ub, ob):
+                        continue
+                    saved_out = _norm_dir_str(str(data.get("output_dir", "")))
+                    if base_out and saved_out:
+                        if not (saved_out == base_out or saved_out.startswith(base_out + os.sep)):
+                            continue
+                    return {
+                        "exists": True,
+                        "type": str(data.get("type", "")).upper(),
+                        "name": str(data.get("archive_name", "")),
+                        "next_offset": int(data.get("next_offset", 0)),
+                        "files": int(data.get("files_done", data.get("files_seen", 0))),
+                        "total_size": int(data.get("total_size", 0)),
+                        "output_dir": str(data.get("output_dir", "")),
+                    }
+                except Exception:
+                    continue
+            return {"exists": False}
         except Exception:
             return {"exists": False}
 
@@ -370,6 +457,8 @@ class BridgeAPI:
                 cmd.append("--force-zip")
             if opts.get("force_stream"):
                 cmd.append("--force-stream")
+            if opts.get("subfolder", True) and not opts.get("info_only"):
+                cmd.append("--subfolder")
 
             self._emit({"type": "starting", "workers": workers})
             self._log(f"[*] Launching {os.path.basename(exe)} ({workers} workers)", "info")
@@ -487,6 +576,9 @@ class BridgeAPI:
 
     def read_clipboard(self) -> dict:
         return {"text": _win_read_clipboard().strip()}
+
+    def write_clipboard(self, text: str) -> dict:
+        return {"ok": _win_write_clipboard(str(text or ""))}
 
     def minimize(self) -> None:
         if self._window:
@@ -636,6 +728,7 @@ def main():
         min_size=(960, 640),
         frameless=False,
         resizable=True,
+        text_select=True,
         background_color="#060910",
     )
     api._window = win

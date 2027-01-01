@@ -339,6 +339,26 @@
   .rh-ne { top: 0; right: 0; width: 10px; height: 10px; cursor: nesw-resize; }
   .rh-sw { bottom: 0; left: 0; width: 10px; height: 10px; cursor: nesw-resize; }
   .rh-se { bottom: 0; right: 0; width: 10px; height: 10px; cursor: nwse-resize; }
+
+  /* Text selection & dark right-click context menu */
+  .col, .card, label, button, .sec-hdr { user-select: none; -webkit-user-select: none; }
+  input, textarea, .log-body, .log-line, .info-table { user-select: text !important; -webkit-user-select: text !important; }
+  .ctx-menu {
+    position: fixed; z-index: 999; min-width: 156px;
+    background: #0d1424; border: 1px solid #2a3e5e; border-radius: 8px;
+    padding: 5px; box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+    display: none; flex-direction: column; gap: 2px;
+  }
+  .ctx-menu.open { display: flex; }
+  .ctx-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    width: 100%; border: none; background: transparent; color: #e2e8f0;
+    font-family: var(--sans); font-size: 12px; font-weight: 600;
+    padding: 6px 10px; border-radius: 5px; cursor: pointer; text-align: left;
+  }
+  .ctx-item:hover:not(:disabled) { background: rgba(0, 240, 255, 0.14); color: #fff; }
+  .ctx-item:disabled { opacity: 0.35; cursor: default; }
+  .ctx-k { font-family: var(--mono); font-size: 10px; color: #64748b; }
 </style>
 </head>
 <body>
@@ -347,7 +367,7 @@
     <div class="brand" onmousedown="if(event.button===0) resizeWin(2)">
       <div class="brand-icon">⬡</div>
       <span class="brand-name">AKGXTRACT</span>
-      <span class="version-pill">v3.0</span>
+      <span class="version-pill">v3.1</span>
     </div>
     <div class="drag-spacer" onmousedown="if(event.button===0) resizeWin(2)"></div>
     <div class="title-right no-drag">
@@ -375,7 +395,7 @@
         <div class="sec-hdr">Source Archive URL</div>
         <div class="card" style="margin-top:8px;">
           <div class="input-row">
-            <input id="urlInput" class="field" type="text" placeholder="Paste direct download URL (ZIP, RAR, TAR, 7Z...)" />
+            <input id="urlInput" class="field" type="text" placeholder="Paste direct download URL (ZIP, RAR, TAR, 7Z...)" oninput="debouncedCheckResume()" />
             <button class="btn btn-paste" onclick="pasteUrl()">Paste</button>
           </div>
           <div class="chip-row">
@@ -389,7 +409,7 @@
         <div class="sec-hdr">Target Destination</div>
         <div class="card" style="margin-top:8px;">
           <div class="input-row">
-            <input id="outInput" class="field" type="text" placeholder="Output folder..." onchange="checkResume()" />
+            <input id="outInput" class="field" type="text" placeholder="Output folder..." onchange="lastTargetDir=''; checkResume()" />
             <button class="btn btn-browse" onclick="browseFolder()">Browse</button>
             <button class="btn btn-icon" title="Open Output Folder" onclick="openFolder()">↗</button>
           </div>
@@ -400,8 +420,13 @@
         <div class="sec-hdr">Engine &amp; Options</div>
         <div class="card opt-card" style="margin-top:8px;">
           <label class="toggle-row highlight">
-            <span class="t-label">Skip Existing / Auto-Resume (.akg_resume)</span>
+            <span class="t-label">Skip Existing / Auto-Resume (global saves)</span>
             <span class="switch"><input id="optSkip" type="checkbox" checked onchange="syncStartLabel()" /><span class="slider"></span></span>
+          </label>
+
+          <label class="toggle-row">
+            <span class="t-label">Auto Archive Subfolder (named after archive)</span>
+            <span class="switch"><input id="optSubfolder" type="checkbox" checked /><span class="slider"></span></span>
           </label>
 
           <div class="toggle-grid">
@@ -437,7 +462,7 @@
           <div class="engine-note">
             <strong>⚡ ParallelRangeStream</strong> (live 64 KB counter · 1.8 s EMA)<br/>
             • ZIP/ZIP64 Index-First · CRC32 · Deflate64 · Zstd · BZip2<br/>
-            • RAR4/RAR5 On-the-Fly Tracker · synthetic header resume
+            • RAR4/RAR5 + 7Z On-the-Fly Streaming · global resume saves
           </div>
         </div>
 
@@ -589,6 +614,8 @@
   let samples = [];
   let lastSparkMs = 0;
   let elapsedTimer = null;
+  let resumeTimer = null;
+  let lastTargetDir = "";
 
   function hasApi() {
     return Boolean(window.pywebview && window.pywebview.api);
@@ -660,6 +687,7 @@
   function clearLogs() { logs = []; renderLogs(); }
   function copyLogs() {
     const txt = logs.map(l => l.msg).join("\n");
+    apiCall("write_clipboard", txt);
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(txt).catch(() => {});
     }
@@ -690,15 +718,26 @@
       : "▶  START EXTRACTION";
   }
 
+  function debouncedCheckResume() {
+    clearTimeout(resumeTimer);
+    resumeTimer = setTimeout(checkResume, 260);
+  }
+
   async function checkResume() {
     const out = $("outInput").value.trim();
-    if (!out) return;
-    const info = await apiCall("check_resume", out);
+    const url = $("urlInput").value.trim();
+    if (!url) {
+      hasResume = false;
+      $("resumeChip").classList.add("hidden");
+      syncStartLabel();
+      return;
+    }
+    const info = await apiCall("check_resume", out, url);
     if (info && info.exists) {
       hasResume = true;
       $("resumeChip").textContent = info.next_offset > 0
-        ? `.akg_resume · ${info.type} @ ${fmtBytes(info.next_offset)}`
-        : `.akg_resume · ${info.type} (${info.files} files done)`;
+        ? `Resume · ${info.type} @ ${fmtBytes(info.next_offset)}`
+        : `Resume · ${info.type} (${info.files} files done)`;
       $("resumeChip").classList.remove("hidden");
     } else {
       hasResume = false;
@@ -712,6 +751,7 @@
     if (res && res.text) {
       $("urlInput").value = res.text;
       addLog("info", "[ui] Pasted URL from clipboard.");
+      checkResume();
       return;
     }
     try {
@@ -728,7 +768,7 @@
     }
   }
   function openFolder() {
-    apiCall("open_folder", $("outInput").value.trim());
+    apiCall("open_folder", lastTargetDir || $("outInput").value.trim());
   }
 
   function closeInfoModal() { $("infoModal").classList.remove("open"); }
@@ -751,6 +791,7 @@
   }
 
   function resetDashboard() {
+    lastTargetDir = "";
     peakBps = 0;
     samples = [];
     lastSparkMs = 0;
@@ -804,6 +845,7 @@
       info_only: $("optInfo").checked,
       force_zip: $("optZip").checked,
       force_stream: $("optStream").checked,
+      subfolder: $("optSubfolder").checked,
     });
     if (res && res.ok === false) {
       running = false;
@@ -826,6 +868,7 @@
     switch (evt.type) {
       case "url_resolved":
         $("urlInput").value = evt.url || "";
+        checkResume();
         break;
       case "starting":
         $("statusMid").textContent = `Workers: ${evt.workers} · Initializing`;
@@ -834,6 +877,7 @@
         const fmt = String(evt.fmt || "archive").toUpperCase();
         const sz = evt.size > 0 ? fmtBytes(evt.size) : "unknown size";
         const rng = evt.range ? "HTTP 206" : "single stream";
+        if (evt.target_dir) lastTargetDir = evt.target_dir;
         $("fmtChip").textContent = `${fmt} · ${sz} · ${rng}`;
         $("fmtChip").classList.remove("hidden");
         setMode("running", `${fmt} · ${evt.workers}x`);
@@ -909,7 +953,7 @@
           addLog("ok", `[OK] Finished ${evt.files_done || 0} files · ${fmtBytes(evt.extracted)} @ ${fmtSpeed(evt.speed_bps)}`);
         } else if (st === "paused") {
           setMode("paused", "PAUSED");
-          $("statusLeft").textContent = evt.resumable ? "Paused · .akg_resume saved" : "Paused (no checkpoint for this format)";
+          $("statusLeft").textContent = evt.resumable ? "Paused · resume saved" : "Paused (no checkpoint for this format)";
         } else {
           setMode("error", `EXIT ${evt.code}`);
           $("statusLeft").textContent = "Finished with errors";
@@ -939,6 +983,131 @@
 
   if (hasApi()) initApp();
   else window.addEventListener("pywebviewready", initApp);
+</script>
+
+<div id="ctxMenu" class="ctx-menu" onmousedown="event.preventDefault()">
+  <button class="ctx-item" id="ctxCut" onclick="ctxDo('cut')"><span>Cut</span><span class="ctx-k">Ctrl+X</span></button>
+  <button class="ctx-item" id="ctxCopy" onclick="ctxDo('copy')"><span>Copy</span><span class="ctx-k">Ctrl+C</span></button>
+  <button class="ctx-item" id="ctxPaste" onclick="ctxDo('paste')"><span>Paste</span><span class="ctx-k">Ctrl+V</span></button>
+  <button class="ctx-item" id="ctxAll" onclick="ctxDo('all')"><span>Select All</span><span class="ctx-k">Ctrl+A</span></button>
+</div>
+<script>
+  (function () {
+    let ctxTarget = null;
+    const menu = document.getElementById("ctxMenu");
+    const btnCut = document.getElementById("ctxCut");
+    const btnCopy = document.getElementById("ctxCopy");
+    const btnPaste = document.getElementById("ctxPaste");
+
+    function closeCtx() { menu.classList.remove("open"); ctxTarget = null; }
+
+    function isEditable(el) {
+      return el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA") && !el.readOnly && !el.disabled;
+    }
+
+    function writeClip(text) {
+      if (!text) return;
+      apiCall("write_clipboard", text);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).catch(() => {});
+      }
+    }
+
+    // Reliable Ctrl+C fallback even on file:// WebView2 or non-English keyboard layouts
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeCtx();
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.code === "KeyC" || (e.key || "").toLowerCase() === "c")) {
+        const el = document.activeElement;
+        if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA")) {
+          const s = el.selectionStart || 0, end = el.selectionEnd || 0;
+          if (end > s) writeClip(el.value.slice(s, end));
+        } else {
+          const sel = window.getSelection ? String(window.getSelection()) : "";
+          if (sel) writeClip(sel);
+        }
+      }
+    });
+
+    document.addEventListener("contextmenu", (e) => {
+      const ed = e.target.closest("input, textarea");
+      const logBox = e.target.closest("#logBody, #infoModal .modal-body");
+      if (!ed && !logBox) {
+        e.preventDefault();
+        closeCtx();
+        return;
+      }
+      e.preventDefault();
+      ctxTarget = ed || logBox;
+      if (ed) {
+        const hasSel = (ed.selectionEnd || 0) > (ed.selectionStart || 0);
+        const canEdit = isEditable(ed);
+        btnCut.style.display = "flex";
+        btnPaste.style.display = "flex";
+        btnCut.disabled = !(canEdit && hasSel);
+        btnCopy.disabled = !hasSel;
+        btnPaste.disabled = !canEdit;
+      } else {
+        btnCut.style.display = "none";
+        btnPaste.style.display = "none";
+        const sel = window.getSelection ? String(window.getSelection()) : "";
+        btnCopy.disabled = !(sel || logBox.id === "logBody");
+      }
+      menu.classList.add("open");
+      const mw = menu.offsetWidth || 160, mh = menu.offsetHeight || 130;
+      const x = Math.min(e.clientX, window.innerWidth - mw - 6);
+      const y = Math.min(e.clientY, window.innerHeight - mh - 6);
+      menu.style.left = Math.max(4, x) + "px";
+      menu.style.top = Math.max(4, y) + "px";
+    });
+
+    window.ctxDo = async function (action) {
+      const t = ctxTarget;
+      closeCtx();
+      if (!t) return;
+      if (t.tagName === "INPUT" || t.tagName === "TEXTAREA") {
+        t.focus();
+        const s = t.selectionStart || 0, e = t.selectionEnd || 0;
+        if (action === "copy") {
+          if (e > s) writeClip(t.value.slice(s, e));
+        } else if (action === "cut") {
+          if (e > s && isEditable(t)) {
+            writeClip(t.value.slice(s, e));
+            t.setRangeText("", s, e, "end");
+            t.dispatchEvent(new Event("input", { bubbles: true }));
+          }
+        } else if (action === "paste" && isEditable(t)) {
+          let txt = "";
+          const res = await apiCall("read_clipboard");
+          if (res && typeof res.text === "string") txt = res.text;
+          else if (navigator.clipboard && navigator.clipboard.readText) {
+            try { txt = await navigator.clipboard.readText(); } catch {}
+          }
+          if (txt) {
+            t.setRangeText(txt, s, e, "end");
+            t.dispatchEvent(new Event("input", { bubbles: true }));
+          }
+        } else if (action === "all") {
+          t.select();
+        }
+      } else {
+        if (action === "copy") {
+          const sel = window.getSelection ? String(window.getSelection()) : "";
+          if (sel) writeClip(sel);
+          else if (t.id === "logBody") copyLogs();
+        } else if (action === "all" && window.getSelection) {
+          const rng = document.createRange();
+          rng.selectNodeContents(t);
+          const ws = window.getSelection();
+          ws.removeAllRanges();
+          ws.addRange(rng);
+        }
+      }
+    };
+
+    document.addEventListener("mousedown", (e) => { if (!e.target.closest("#ctxMenu")) closeCtx(); });
+    window.addEventListener("blur", closeCtx);
+    window.addEventListener("resize", closeCtx);
+  })();
 </script>
 </body>
 </html>
