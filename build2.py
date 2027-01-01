@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """
-Unified game archive extractor (v2)
+Unified game archive extractor (v3.0)
 Engines:
  - ZIP / ZIP64 : Index-First Parallel Range Stream (CRC32, Flag 0x08 immune, zip-slip safe, .akg_resume)
  - RAR4 / RAR5 : Parallel Range Stream + On-the-Fly Header Tracker + Slice Wrapper Resume (.akg_resume)
  - TAR / 7Z+   : Parallel Range Stream piped directly into bsdtar (handles unknown Content-Length)
 
-Requirements:
-    pip install remotezip tqdm zstandard requests zipfile_deflate64
+New in v3.0:
+ - Live 64 KB worker byte counter + 1.8 s EMA speed (zero 2 MB chunk stutter)
+ - --json-progress JSONL telemetry stream for PyWebView UI
+ - Graceful stdin STOP command for instant .akg_resume flushing
 """
 
 import argparse
 import bz2
 import hashlib
 import json
+import math
 import os
 import shutil
 import signal
@@ -23,11 +26,9 @@ import sys
 import threading
 import time
 import zlib
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-# Force Windows to use UTF-8 so progress output never crashes
 if sys.stdout is not None:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -36,7 +37,7 @@ if sys.stdout is not None:
 
 try:
     import zipfile
-    import zipfile_deflate64  # noqa: F401 - registers Deflate64 (method 9) in zipfile
+    import zipfile_deflate64  # noqa: F401 - registers Deflate64 (method 9)
     HAS_DEFLATE64 = True
 except ImportError:
     import zipfile
@@ -68,7 +69,7 @@ except ImportError:
 
 BANNER = """
   ┌──────────────────────────────────────────┐
-  │       Universal Archive Extractor         │
+  │       Universal Archive Extractor v3      │
   │   ZIP  RAR  TAR  7Z  GZ  BZ2  ZSTD ...   │
   └──────────────────────────────────────────┘"""
 
@@ -87,11 +88,40 @@ COMPRESSION_NAMES = {
     99: "AES",
 }
 
-DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-VERIFY_SSL = False  # Kept False per project setting
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+VERIFY_SSL = False
 
 _STOP_EVENT = threading.Event()
 _THREAD_LOCAL = threading.local()
+_EMIT_LOCK = threading.Lock()
+_JSON_MODE = False
+
+
+def emit_json(payload: dict) -> None:
+    if not _JSON_MODE:
+        return
+    line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    with _EMIT_LOCK:
+        try:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
+
+
+def log_msg(msg: str, level: str = "info", quiet: bool = False, pbar=None) -> None:
+    if _JSON_MODE:
+        emit_json({"type": "log", "level": level, "msg": msg})
+        return
+    if quiet:
+        return
+    if pbar is not None:
+        tqdm.write(msg)
+    else:
+        print(msg, flush=True)
 
 
 def _on_signal(signum, frame):
@@ -105,8 +135,19 @@ except Exception:
     pass
 
 
+def _start_stdin_stop_watcher():
+    def _watch():
+        try:
+            for line in sys.stdin:
+                if line.strip().upper() == "STOP":
+                    _STOP_EVENT.set()
+                    return
+        except Exception:
+            return
+    threading.Thread(target=_watch, daemon=True).start()
+
+
 def default_workers() -> int:
-    # Scale cleanly with CPU cores for parallel HTTP Range I/O (capped at 12 to avoid CDN 429s)
     cores = os.cpu_count() or 2
     return max(4, min(12, cores * 2))
 
@@ -147,7 +188,6 @@ def fmt_duration(s: float) -> str:
 
 
 def safe_path(p: Path) -> Path:
-    """Bypass Windows 260-char MAX_PATH limit so deep game files are never skipped."""
     if os.name == "nt":
         p_abs = str(p.resolve())
         if not p_abs.startswith("\\\\?\\"):
@@ -159,8 +199,7 @@ def _strip_win_prefix(s: str) -> str:
     return s[4:] if s.startswith("\\\\?\\") else s
 
 
-def safe_dest_path(output_dir: Path, member_name: str) -> Path | None:
-    """Prevent zip-slip (absolute paths, drive letters, .. traversal)."""
+def safe_dest_path(output_dir: Path, member_name: str):
     norm = member_name.replace("\\", "/")
     if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha()):
         return None
@@ -178,13 +217,14 @@ def safe_dest_path(output_dir: Path, member_name: str) -> Path | None:
 
 
 def make_archive_id(url: str, total_size: int, extra: str = "") -> str:
-    """Identify archive across refreshed signed URLs (ignore query token changes)."""
     base_url = url.split("?", 1)[0].split("#", 1)[0]
     raw = f"{base_url}|{total_size}|{extra}".encode("utf-8", errors="replace")
     return hashlib.sha1(raw).hexdigest()[:20]
 
 
 def box(title: str, rows: list, width: int = 48) -> None:
+    if _JSON_MODE:
+        return
     print(f"\n  ┌{'─' * (width + 2)}┐")
     print(f"  │  {title:<{width}}│")
     print(f"  ├{'─' * (width + 2)}┤")
@@ -194,9 +234,9 @@ def box(title: str, rows: list, width: int = 48) -> None:
     print(f"  └{'─' * (width + 2)}┘", flush=True)
 
 
-# ─── Tool locator ─────────────────────────────────────────────────────────────
+# ─── Tool Locator ─────────────────────────────────────────────────────────────
 
-def _find(name: str) -> str | None:
+def _find(name: str):
     base_dir = os.path.dirname(os.path.abspath(__file__))
     candidates = [
         Path(base_dir) / name,
@@ -209,7 +249,7 @@ def _find(name: str) -> str | None:
     return shutil.which(name)
 
 
-def find_bsdtar() -> str | None:
+def find_bsdtar():
     found = _find("bsdtar.exe") or _find("bsdtar")
     if found:
         return found
@@ -220,7 +260,57 @@ def find_bsdtar() -> str | None:
     return None
 
 
-# ─── RAR helpers (from Remote Inspector) ──────────────────────────────────────
+# ─── Live Byte Meter & Smooth 1.8s EMA Speed ──────────────────────────────────
+
+class LiveByteMeter:
+    """
+    Thread-safe live byte counter updated on every 64 KB piece arriving from ANY worker.
+    Eliminates 1-2 MB chunk completion stutters on both CLI tqdm and PyWebView UI.
+    """
+    def __init__(self, start_offset: int, total_size: int):
+        self._lock = threading.Lock()
+        self.total_size = total_size
+        self.base_offset = start_offset
+        self.live_bytes = 0
+        self.net_bytes = 0
+        self.generation = 0
+        self._last_t = time.monotonic()
+        self._last_net = 0
+        self._ema_bps = 0.0
+
+    def add_live(self, delta: int, gen: int) -> None:
+        with self._lock:
+            if gen != self.generation or delta == 0:
+                return
+            self.live_bytes = max(0, self.live_bytes + delta)
+            self.net_bytes = max(0, self.net_bytes + delta)
+
+    def jump_to(self, new_offset: int) -> int:
+        with self._lock:
+            self.generation += 1
+            self.base_offset = new_offset
+            self.live_bytes = 0
+            return self.generation
+
+    def snapshot(self) -> tuple:
+        with self._lock:
+            now = time.monotonic()
+            dt = now - self._last_t
+            cur_net = self.net_bytes
+            if dt >= 0.05:
+                delta = max(0, cur_net - self._last_net)
+                self._last_t = now
+                self._last_net = cur_net
+                inst = delta / dt
+                alpha = 1.0 - math.exp(-dt / 1.8)
+                self._ema_bps = inst if self._ema_bps == 0.0 else (self._ema_bps + alpha * (inst - self._ema_bps))
+            done = self.base_offset + self.live_bytes
+            if self.total_size > 0:
+                done = min(self.total_size, done)
+            return done, cur_net, int(self._ema_bps)
+
+
+# ─── RAR Helpers & On-the-Fly Header Tracker ──────────────────────────────────
 
 def _vint(buf, pos):
     result = 0
@@ -258,7 +348,6 @@ def find_rar_sig(data: bytes, allow_sfx: bool = False):
 
 
 def rar_slice_wrapper(fmt: str, is_solid: bool) -> bytes:
-    """Synthesize minimal valid RAR4/RAR5 archive header so bsdtar can start at any non-solid hpos."""
     if fmt == "rar5":
         mb = bytes([1, 0, 4 if is_solid else 0])
         crc = zlib.crc32(bytes([len(mb)]) + mb) & 0xFFFFFFFF
@@ -271,10 +360,7 @@ def rar_slice_wrapper(fmt: str, is_solid: bool) -> bytes:
 
 
 class RarCheckpointTracker:
-    """
-    Zero-overhead on-the-fly RAR4/RAR5 header parser.
-    Skips file payloads in O(1); updates last_safe_hpos at every non-solid, non-split file header.
-    """
+    """Zero-overhead RAR4/RAR5 header parser. Skips file payloads in O(1)."""
     def __init__(self, fmt: str, start_pos: int, skip_initial: int = 0, archive_solid: bool = False):
         self.fmt = fmt
         self.pos = start_pos
@@ -306,7 +392,6 @@ class RarCheckpointTracker:
             if hsize == 0 or total > 2 * 1024 * 1024:
                 raise ValueError(f"implausible RAR5 header size {hsize}")
             return total
-        # rar4
         if blen < 7:
             return 7
         hsize = struct.unpack_from("<H", self.hdr_buf, 5)[0]
@@ -329,10 +414,10 @@ class RarCheckpointTracker:
         if hflags & 0x2:
             data_size, pos = _vint(blk, pos)
 
-        if htype == 1:  # Main archive header
+        if htype == 1:
             aflags, _ = _vint(blk, pos)
             self.archive_solid = bool(aflags & 0x4)
-        elif htype == 2:  # File header
+        elif htype == 2:
             fflags, pos = _vint(blk, pos)
             unp_size, pos = _vint(blk, pos)
             _attr, pos = _vint(blk, pos)
@@ -373,13 +458,13 @@ class RarCheckpointTracker:
             return
         add = struct.unpack_from("<I", blk, 7)[0] if (hflags & 0x8000 and hsize >= 11) else 0
 
-        if htype == 0x73:  # Main header
+        if htype == 0x73:
             self.archive_solid = bool(hflags & 0x8)
             if hflags & 0x80:
                 self.encrypted_headers = True
                 self.enabled = False
                 return
-        elif htype == 0x74 and hsize >= 32:  # File header
+        elif htype == 0x74 and hsize >= 32:
             pack, unp = struct.unpack_from("<II", blk, 7)
             if (hflags & 0x100) and hsize >= 40:
                 hp, hu = struct.unpack_from("<II", blk, 32)
@@ -453,7 +538,6 @@ class RarCheckpointTracker:
 # ─── Single-Request Remote Probe ──────────────────────────────────────────────
 
 def probe_remote(url: str) -> dict:
-    """Single GET Range: bytes=0-15 probe (works even when servers block HEAD)."""
     info = {
         "url": url,
         "type": "unknown",
@@ -463,8 +547,13 @@ def probe_remote(url: str) -> dict:
     }
     sess = get_thread_session()
     try:
-        r = sess.get(url, headers={"Range": "bytes=0-15", "Accept-Encoding": "identity"},
-                     stream=True, allow_redirects=True, timeout=(15, 25))
+        r = sess.get(
+            url,
+            headers={"Range": "bytes=0-15", "Accept-Encoding": "identity"},
+            stream=True,
+            allow_redirects=True,
+            timeout=(15, 25),
+        )
         try:
             info["url"] = r.url or url
             if r.status_code == 206:
@@ -497,10 +586,15 @@ def probe_remote(url: str) -> dict:
             return info
 
         if chunk.startswith(b"MZ") and info["supports_range"] and info["size"] > 1024:
-            sr = sess.get(info["url"],
-                          headers={"Range": f"bytes=0-{min(1024 * 1024, info['size']) - 1}",
-                                   "Accept-Encoding": "identity"},
-                          stream=True, timeout=(15, 25))
+            sr = sess.get(
+                info["url"],
+                headers={
+                    "Range": f"bytes=0-{min(1024 * 1024, info['size']) - 1}",
+                    "Accept-Encoding": "identity",
+                },
+                stream=True,
+                timeout=(15, 25),
+            )
             try:
                 if sr.status_code == 206:
                     sfx_head = b"".join(sr.iter_content(65536))
@@ -526,7 +620,7 @@ def probe_remote(url: str) -> dict:
 
 # ─── High-Speed Parallel Sliding-Window Stream Reader ─────────────────────────
 
-def _parse_content_range_start(header_val: str) -> int | None:
+def _parse_content_range_start(header_val: str):
     if not header_val.lower().startswith("bytes "):
         return None
     try:
@@ -538,27 +632,24 @@ def _parse_content_range_start(header_val: str) -> int | None:
 
 class ParallelRangeStream:
     """
-    High-speed sequential byte stream backed by:
-      - Parallel sliding-window HTTP 206 Range prefetching (when supported), OR
-      - Resilient single-connection streaming fallback (when Range/Content-Length unavailable).
-    Supports .seek_to(offset) to jump past already-extracted files without downloading them.
+    Parallel HTTP 206 Range sliding-window streamer (1 MB chunks, 64 KB live byte reporting).
+    Falls back cleanly to single-connection streaming when Range/Content-Length unavailable.
     """
     def __init__(self, url: str, total_size: int, start_offset: int = 0,
                  workers: int = 1, supports_range: bool = True,
-                 chunk_size: int = 2 * 1024 * 1024, max_retries: int = 8,
-                 pbar=None, stop_event: threading.Event | None = None):
+                 chunk_size: int = 1024 * 1024, max_retries: int = 8,
+                 meter: LiveByteMeter = None, stop_event=None, quiet: bool = False):
         self.url = url
         self.total_size = total_size
         self.workers = max(1, workers)
         self.supports_range = supports_range
         self.chunk_size = chunk_size
         self.max_retries = max_retries
-        self.pbar = pbar
+        self.meter = meter or LiveByteMeter(start_offset, total_size)
         self.stop_event = stop_event or _STOP_EVENT
+        self.quiet = quiet
 
         self.logical_pos = start_offset
-        self.downloaded_bytes = 0
-        self._chunks = deque()
         self._cur = b""
         self._cur_off = 0
         self._eof = False
@@ -577,6 +668,7 @@ class ParallelRangeStream:
         self._single_resp = None
         self._single_iter = None
         self._single_pos = start_offset
+        self._gen = self.meter.generation
 
         if self._use_parallel:
             self._init_parallel(start_offset)
@@ -615,11 +707,9 @@ class ParallelRangeStream:
         self._close_single()
 
     def seek_to(self, new_offset: int):
-        """Jump straight to new_offset via HTTP Range instead of downloading skipped bytes."""
         if new_offset == self.logical_pos:
             return
         if not self.supports_range and new_offset > self.logical_pos:
-            # Non-rangeable server: must read and discard
             rem = new_offset - self.logical_pos
             while rem > 0:
                 b = self.read_exact(min(256 * 1024, rem))
@@ -627,19 +717,17 @@ class ParallelRangeStream:
                     break
                 rem -= len(b)
             return
-        if self.pbar and new_offset > self.logical_pos:
-            self.pbar.update(new_offset - self.logical_pos)
-        self._chunks.clear()
         self._cur = b""
         self._cur_off = 0
         self.logical_pos = new_offset
+        self._gen = self.meter.jump_to(new_offset)
         self._eof = bool(self.total_size and new_offset >= self.total_size)
         if self._use_parallel:
             self._init_parallel(new_offset)
         else:
             self._connect_single(new_offset)
 
-    def _fetch_range_chunk(self, start: int, length: int) -> bytes:
+    def _fetch_range_chunk(self, start: int, length: int, gen: int) -> bytes:
         end = start + length - 1
         backoff = 1.0
         last_err = None
@@ -647,6 +735,7 @@ class ParallelRangeStream:
             if self.stop_event.is_set():
                 raise InterruptedError("Stopped by user")
             resp = None
+            attempt_bytes = 0
             try:
                 sess = get_thread_session()
                 resp = sess.get(
@@ -658,31 +747,41 @@ class ParallelRangeStream:
                 if resp.status_code in (401, 403, 404, 410, 416):
                     raise ValueError(f"Permanent HTTP {resp.status_code} at offset {start}")
                 if resp.status_code == 200:
-                    raise ValueError(f"Server ignored Range header (returned HTTP 200 instead of 206) at offset {start}")
+                    raise ValueError(f"Server ignored Range header (returned HTTP 200) at offset {start}")
                 if resp.status_code in (429, 503):
                     ra = resp.headers.get("Retry-After", "")
                     wait = min(15.0, float(ra)) if ra.isdigit() else backoff
-                    raise OSError(f"HTTP {resp.status_code} (rate-limited/unavailable), wait {wait:.1f}s")
+                    raise OSError(f"HTTP {resp.status_code} (rate-limited/unavailable), retry in {wait:.0f}s")
                 if resp.status_code != 206:
                     raise OSError(f"HTTP {resp.status_code} (expected 206)")
                 cr_start = _parse_content_range_start(resp.headers.get("Content-Range", ""))
                 if cr_start is not None and cr_start != start:
                     raise ValueError(f"Mismatched Content-Range start {cr_start} != {start}")
                 buf = bytearray()
-                for part in resp.iter_content(256 * 1024):
+                for part in resp.iter_content(64 * 1024):
                     if self.stop_event.is_set():
                         raise InterruptedError("Stopped by user")
                     if part:
                         buf.extend(part)
+                        n = len(part)
+                        attempt_bytes += n
+                        self.meter.add_live(n, gen)
                 if len(buf) < length:
                     raise OSError(f"Short read at {start}: got {len(buf)}/{length}")
+                if len(buf) > length:
+                    self.meter.add_live(-(len(buf) - length), gen)
                 return bytes(buf[:length])
             except (InterruptedError, ValueError):
+                if attempt_bytes:
+                    self.meter.add_live(-attempt_bytes, gen)
                 raise
             except Exception as e:
+                if attempt_bytes:
+                    self.meter.add_live(-attempt_bytes, gen)
                 last_err = e
                 if attempt + 1 >= self.max_retries:
                     break
+                log_msg(f"[WARN] Chunk @{fmt_size(start)} retry {attempt + 1}/{self.max_retries}: {e}", "warn", self.quiet)
                 if self.stop_event.wait(backoff):
                     raise InterruptedError("Stopped by user")
                 backoff = min(15.0, backoff * 2)
@@ -697,11 +796,11 @@ class ParallelRangeStream:
     def _fill_window(self):
         if not self._executor:
             return
-        max_inflight = min(self.workers + 4, 16)
+        max_inflight = min(self.workers + 6, 20)
         while self._next_fetch_off < self.total_size and len(self._inflight) < max_inflight:
             length = min(self.chunk_size, self.total_size - self._next_fetch_off)
             self._inflight[self._next_submit_idx] = self._executor.submit(
-                self._fetch_range_chunk, self._next_fetch_off, length
+                self._fetch_range_chunk, self._next_fetch_off, length, self._gen
             )
             self._next_fetch_off += length
             self._next_submit_idx += 1
@@ -727,7 +826,7 @@ class ParallelRangeStream:
                 if offset == 0 and resp.status_code not in (200, 206):
                     raise OSError(f"HTTP {resp.status_code}")
                 self._single_resp = resp
-                self._single_iter = resp.iter_content(256 * 1024)
+                self._single_iter = resp.iter_content(64 * 1024)
                 return
             except (InterruptedError, ValueError):
                 if resp is not None:
@@ -744,7 +843,7 @@ class ParallelRangeStream:
                         pass
                 if attempt + 1 >= self.max_retries:
                     raise ConnectionError(f"Stream connect failed after {self.max_retries} retries: {e}")
-                tqdm.write(f"\n  [WARN] Connection dropped at {fmt_size(offset)}. Reconnecting in {backoff:.0f}s... ({e})")
+                log_msg(f"[WARN] Connection dropped at {fmt_size(offset)}. Reconnecting in {backoff:.0f}s... ({e})", "warn", self.quiet)
                 if self.stop_event.wait(backoff):
                     raise InterruptedError("Stopped by user")
                 backoff = min(15.0, backoff * 2)
@@ -759,13 +858,8 @@ class ParallelRangeStream:
             fut = self._inflight.pop(self._next_emit_idx)
             self._next_emit_idx += 1
             self._fill_window()
-            data = fut.result()
-            self.downloaded_bytes += len(data)
-            if self.pbar:
-                self.pbar.update(len(data))
-            return data
+            return fut.result()
 
-        # Single stream
         while True:
             if self.stop_event.is_set():
                 raise InterruptedError("Stopped by user")
@@ -774,9 +868,7 @@ class ParallelRangeStream:
                 if not chunk:
                     raise StopIteration
                 self._single_pos += len(chunk)
-                self.downloaded_bytes += len(chunk)
-                if self.pbar:
-                    self.pbar.update(len(chunk))
+                self.meter.add_live(len(chunk), self._gen)
                 return chunk
             except StopIteration:
                 if not self.total_size or self._single_pos >= self.total_size:
@@ -831,20 +923,17 @@ class ParallelRangeStream:
 
 # ─── Resume Checkpoint Helpers ────────────────────────────────────────────────
 
-def load_resume(resume_file: Path, expected_id: str) -> dict | None:
+def load_resume(resume_file: Path, expected_id: str):
     if not resume_file.exists():
         return None
     try:
         raw = resume_file.read_text(encoding="utf-8").strip()
-        if not raw:
+        if not raw or not raw.startswith("{"):
             return None
-        if raw.startswith("{"):
-            data = json.loads(raw)
-            if data.get("archive_id") and data.get("archive_id") != expected_id:
-                return None
-            return data
-        # Legacy CSV fallback ("offset,bytes") - only used if size is missing? Better ignore mismatched legacy files safely
-        return None
+        data = json.loads(raw)
+        if data.get("archive_id") and data.get("archive_id") != expected_id:
+            return None
+        return data
     except Exception:
         return None
 
@@ -856,6 +945,53 @@ def save_resume(resume_file: Path, payload: dict) -> None:
         os.replace(tmp, resume_file)
     except Exception:
         pass
+
+
+# ─── Smooth Telemetry Emitter Thread ──────────────────────────────────────────
+
+def start_telemetry_thread(meter: LiveByteMeter, state_fn, quiet: bool, pbar=None):
+    stop_ev = threading.Event()
+
+    def _loop():
+        last_cli_done = meter.base_offset
+        while not stop_ev.wait(0.08):
+            done, _net, speed_bps = meter.snapshot()
+            st = state_fn()
+            total = meter.total_size
+            out_bytes = st.get("out", 0)
+            ratio = (out_bytes / done) if (done > 0 and out_bytes > 0) else 1.0
+            est_total = int(total * ratio) if total > 0 else out_bytes
+            eta_s = int((total - done) / speed_bps) if (total > 0 and speed_bps > 0 and done < total) else None
+            pct = round((done / total) * 100.0, 2) if total > 0 else 0.0
+
+            if _JSON_MODE:
+                emit_json({
+                    "type": "progress",
+                    "pct": min(100.0, max(0.0, pct)),
+                    "done": done,
+                    "total": total,
+                    "speed_bps": speed_bps,
+                    "eta_s": eta_s,
+                    "out": out_bytes,
+                    "ratio": round(ratio, 4),
+                    "est_total": est_total,
+                    "files_done": st.get("files_done", 0),
+                    "files_total": st.get("files_total"),
+                    "safe_offset": st.get("safe_offset", 0),
+                })
+            elif pbar is not None and not quiet:
+                delta = done - last_cli_done
+                if delta > 0:
+                    pbar.update(delta)
+                    last_cli_done = done
+                pbar.set_postfix_str(
+                    f"Out: {fmt_size(out_bytes)} | Ratio: {ratio:.4f}x | Est. Total: {fmt_size(est_total)}",
+                    refresh=False,
+                )
+
+    t = threading.Thread(target=_loop, daemon=True)
+    t.start()
+    return stop_ev, t
 
 
 # ─── ZIP Mode: Index-First Parallel Range Stream ──────────────────────────────
@@ -876,7 +1012,7 @@ def _make_zip_decompressor(method: int):
     raise RuntimeError(f"Unsupported compression method {method} ({COMPRESSION_NAMES.get(method, 'unknown')})")
 
 
-def _find_local_header_resync(reader: ParallelRangeStream, first_bytes: bytes, max_scan: int = 65536) -> bytes | None:
+def _find_local_header_resync(reader: ParallelRangeStream, first_bytes: bytes, max_scan: int = 65536):
     buf = bytearray(first_bytes)
     scanned = 0
     while scanned < max_scan:
@@ -897,29 +1033,39 @@ def _find_local_header_resync(reader: ParallelRangeStream, first_bytes: bytes, m
 
 
 def extract_zip_index_stream(probe: dict, output_dir: Path, skip_existing: bool,
-                             workers: int, quiet: bool) -> None:
+                             workers: int, max_retries: int, quiet: bool) -> None:
     url = probe["url"]
     compressed_total = probe["size"]
     supports_range = probe["supports_range"]
     resume_file = output_dir / ".akg_resume"
 
-    if not quiet:
-        eff_w = workers if (supports_range and compressed_total > 2 * 1024 * 1024) else 1
+    eff_w = workers if (supports_range and compressed_total > 1024 * 1024) else 1
+    if not _JSON_MODE and not quiet:
         print(f"\n  Mode    : ZIP (Index-First Parallel {eff_w}x Stream + CRC32 + Resume)")
-        print(f"  [*] Reading master Central Directory index upfront...", flush=True)
+    log_msg("[*] Reading master Central Directory index upfront...", "info", quiet)
 
     try:
         sess = make_session()
-        with RemoteZip(url, session=sess, initial_buffer_size=512 * 1024,
-                       support_suffix_range=False, headers={"User-Agent": DEFAULT_UA}) as rz:
+        with RemoteZip(
+            url, session=sess, initial_buffer_size=512 * 1024,
+            support_suffix_range=False, headers={"User-Agent": DEFAULT_UA},
+        ) as rz:
             raw_entries = rz.infolist()
             entries = sorted(raw_entries, key=lambda e: e.header_offset)
     except Exception as e:
-        sys.exit(f"\n  [ERROR] Failed to fetch ZIP index: {e}\n")
+        msg = f"Failed to fetch ZIP index: {e}"
+        if _JSON_MODE:
+            emit_json({"type": "log", "level": "err", "msg": f"[ERROR] {msg}"})
+            emit_json({"type": "done", "status": "error", "code": 1, "files_done": 0, "files_total": 0,
+                       "downloaded": 0, "extracted": 0, "ratio": 0.0, "elapsed_s": 0.0, "speed_bps": 0,
+                       "output_dir": str(output_dir)})
+            sys.exit(1)
+        sys.exit(f"\n  [ERROR] {msg}\n")
 
     files_to_get = [e for e in entries if not e.filename.endswith("/")]
     total_uncompressed = sum(e.file_size for e in files_to_get)
     archive_id = make_archive_id(url, compressed_total, str(len(files_to_get)))
+    emit_json({"type": "index", "files": len(files_to_get), "uncompressed": total_uncompressed})
 
     start_entry_idx = 0
     start_offset = 0
@@ -930,8 +1076,7 @@ def extract_zip_index_stream(probe: dict, output_dir: Path, skip_existing: bool,
         saved = load_resume(resume_file, archive_id)
         if saved and saved.get("type") == "zip":
             if saved.get("complete"):
-                if not quiet:
-                    tqdm.write("  [*] Archive was already fully extracted according to .akg_resume.")
+                log_msg("[*] Archive was already fully extracted according to .akg_resume.", "ok", quiet)
                 start_entry_idx = len(entries)
                 start_offset = compressed_total
                 total_bytes_uncompressed = saved.get("extracted_bytes", total_uncompressed)
@@ -948,64 +1093,62 @@ def extract_zip_index_stream(probe: dict, output_dir: Path, skip_existing: bool,
                         matched = True
                         break
                 if not matched and saved_offset > 0 and entries:
-                    # Past the last header -> already complete
                     start_entry_idx = len(entries)
                     start_offset = compressed_total
-                if not quiet and start_offset > 0:
-                    tqdm.write(f"  [*] Resuming directly from file #{files_done + 1} ({fmt_size(start_offset)} skipped)...")
+                if start_offset > 0:
+                    emit_json({"type": "resume", "offset": start_offset, "files": files_done, "fmt": "zip"})
+                    log_msg(f"[*] Resuming directly from file #{files_done + 1} ({fmt_size(start_offset)} skipped)...", "ckpt", quiet)
 
-    if not quiet:
+    if not _JSON_MODE and not quiet:
         print(f"  Archive : {fmt_size(compressed_total)} compressed")
         print(f"  Files   : {len(files_to_get):,} files ({fmt_size(total_uncompressed)} uncompressed)")
         print(f"  Output  : {output_dir}\n", flush=True)
 
-    t0 = time.time()
-    pbar = tqdm(
-        total=compressed_total if compressed_total > 0 else None,
-        unit="B",
-        unit_scale=True,
-        unit_divisor=1024,
-        colour="cyan",
-        desc="  Extracting",
-        leave=True,
-        disable=quiet,
-        mininterval=0.2,
-        bar_format="{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]"
-        if compressed_total > 0 else "{desc}: {n_fmt} [{elapsed}, {rate_fmt}{postfix}]",
-    )
+    t0 = time.monotonic()
+    meter = LiveByteMeter(start_offset=start_offset, total_size=compressed_total)
+    pbar = None
+    if not _JSON_MODE:
+        pbar = tqdm(
+            total=compressed_total if compressed_total > 0 else None,
+            unit="B", unit_scale=True, unit_divisor=1024,
+            colour="cyan", desc="  Extracting", leave=True, disable=quiet,
+            mininterval=0.1, smoothing=0.15,
+            bar_format="{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]"
+            if compressed_total > 0 else "{desc}: {n_fmt} [{elapsed}, {rate_fmt}{postfix}]",
+        )
+        if start_offset > 0:
+            pbar.update(start_offset)
 
-    if start_offset > 0:
-        pbar.update(start_offset)
+    next_resume_offset = start_offset
+    shared = {"out": total_bytes_uncompressed, "files_done": files_done,
+              "files_total": len(files_to_get), "safe_offset": next_resume_offset}
+    em_stop, em_thread = start_telemetry_thread(meter, lambda: shared, quiet, pbar)
 
     reader = None
     has_errors = False
     stopped = False
-    last_ui_ts = 0.0
     last_save_ts = 0.0
-    next_resume_offset = start_offset
 
     def _flush_resume(complete: bool = False):
-        if complete:
-            save_resume(resume_file, {
-                "version": 2, "type": "zip", "archive_id": archive_id,
-                "total_size": compressed_total, "next_offset": compressed_total,
-                "extracted_bytes": total_bytes_uncompressed, "files_done": files_done,
-                "complete": True,
-            })
-        else:
-            save_resume(resume_file, {
-                "version": 2, "type": "zip", "archive_id": archive_id,
-                "total_size": compressed_total, "next_offset": next_resume_offset,
-                "extracted_bytes": total_bytes_uncompressed, "files_done": files_done,
-                "complete": False,
-            })
+        payload = {
+            "version": 3, "type": "zip", "archive_id": archive_id,
+            "total_size": compressed_total,
+            "next_offset": compressed_total if complete else next_resume_offset,
+            "extracted_bytes": total_bytes_uncompressed,
+            "files_done": files_done,
+            "complete": complete,
+        }
+        save_resume(resume_file, payload)
+        if not complete:
+            emit_json({"type": "checkpoint", "files": files_done, "offset": next_resume_offset})
 
     try:
         if start_entry_idx < len(entries):
             reader = ParallelRangeStream(
                 url, compressed_total, start_offset=start_offset,
                 workers=workers, supports_range=supports_range,
-                pbar=pbar, stop_event=_STOP_EVENT,
+                chunk_size=1024 * 1024, max_retries=max_retries,
+                meter=meter, stop_event=_STOP_EVENT, quiet=quiet,
             )
 
         for i in range(start_entry_idx, len(entries)):
@@ -1016,7 +1159,7 @@ def extract_zip_index_stream(probe: dict, output_dir: Path, skip_existing: bool,
             fname = entry.filename
             dest = safe_dest_path(output_dir, fname)
             if dest is None:
-                tqdm.write(f"  [SKIP] Unsafe path blocked (zip-slip): {fname}")
+                log_msg(f"[SKIP] Unsafe path blocked (zip-slip): {fname}", "warn", quiet, pbar)
                 has_errors = True
                 continue
 
@@ -1026,18 +1169,20 @@ def extract_zip_index_stream(probe: dict, output_dir: Path, skip_existing: bool,
 
             next_hdr_off = entries[i + 1].header_offset if (i + 1 < len(entries)) else compressed_total
 
-            # Fast jump for already-existing complete files (does NOT download skipped bytes!)
             if skip_existing and dest.exists():
                 try:
                     if dest.stat().st_size == entry.file_size:
                         files_done += 1
                         total_bytes_uncompressed += entry.file_size
                         next_resume_offset = next_hdr_off
+                        shared["out"] = total_bytes_uncompressed
+                        shared["files_done"] = files_done
+                        shared["safe_offset"] = next_resume_offset
                         if next_hdr_off > reader.logical_pos and supports_range:
                             reader.seek_to(next_hdr_off)
                         else:
                             reader.skip_bytes(max(0, next_hdr_off - reader.logical_pos))
-                        now = time.time()
+                        now = time.monotonic()
                         if now - last_save_ts >= 1.5:
                             _flush_resume(False)
                             last_save_ts = now
@@ -1045,7 +1190,6 @@ def extract_zip_index_stream(probe: dict, output_dir: Path, skip_existing: bool,
                 except OSError:
                     pass
 
-            # Move stream to this file's header offset (seek if large gap, skip if tiny)
             gap = entry.header_offset - reader.logical_pos
             if gap > 0:
                 if gap > 256 * 1024 and supports_range:
@@ -1057,14 +1201,14 @@ def extract_zip_index_stream(probe: dict, output_dir: Path, skip_existing: bool,
 
             hdr = reader.read_exact(30)
             if len(hdr) < 30:
-                tqdm.write(f"  [ERROR] Unexpected EOF reading header for {fname}")
+                log_msg(f"[ERROR] Unexpected EOF reading header for {fname}", "err", quiet, pbar)
                 has_errors = True
                 break
             if hdr[:4] != LOCAL_FILE_HEADER_SIG:
-                tqdm.write(f"  [WARN] Header offset shift at {fname}, scanning forward...")
+                log_msg(f"[WARN] Header offset shift at {fname}, scanning forward...", "warn", quiet, pbar)
                 resynced = _find_local_header_resync(reader, hdr)
                 if not resynced:
-                    tqdm.write(f"  [ERROR] Could not resynchronize header at {fname}")
+                    log_msg(f"[ERROR] Could not resynchronize header at {fname}", "err", quiet, pbar)
                     has_errors = True
                     break
                 hdr = resynced
@@ -1074,10 +1218,8 @@ def extract_zip_index_stream(probe: dict, output_dir: Path, skip_existing: bool,
                 reader.skip_bytes(fname_len + extra_len)
 
             comp_size = entry.compress_size
-            method = entry.compress_type
-
             if entry.flag_bits & 0x1:
-                tqdm.write(f"  [FAIL] {fname}: Encrypted (password required)")
+                log_msg(f"[FAIL] {fname}: Encrypted (password required)", "err", quiet, pbar)
                 if supports_range and next_hdr_off > reader.logical_pos:
                     reader.seek_to(next_hdr_off)
                 else:
@@ -1087,9 +1229,9 @@ def extract_zip_index_stream(probe: dict, output_dir: Path, skip_existing: bool,
                 continue
 
             try:
-                decompressor = _make_zip_decompressor(method)
+                decompressor = _make_zip_decompressor(entry.compress_type)
             except Exception as e:
-                tqdm.write(f"  [FAIL] {fname}: {e}")
+                log_msg(f"[FAIL] {fname}: {e}", "err", quiet, pbar)
                 if supports_range and next_hdr_off > reader.logical_pos:
                     reader.seek_to(next_hdr_off)
                 else:
@@ -1118,6 +1260,7 @@ def extract_zip_index_stream(probe: dict, output_dir: Path, skip_existing: bool,
                         f.write(out)
                         crc = zlib.crc32(out, crc)
                         written += len(out)
+                        shared["out"] = total_bytes_uncompressed + written
 
                 if not stopped and decompressor and hasattr(decompressor, "flush"):
                     out = decompressor.flush()
@@ -1134,7 +1277,7 @@ def extract_zip_index_stream(probe: dict, output_dir: Path, skip_existing: bool,
                 break
 
             if bytes_left > 0 or ((crc & 0xFFFFFFFF) != (entry.CRC & 0xFFFFFFFF)):
-                tqdm.write(f"  [FAIL] {fname}: CRC32 mismatch or truncated stream (removed corrupt file)")
+                log_msg(f"[FAIL] {fname}: CRC32 mismatch or truncated stream", "err", quiet, pbar)
                 try:
                     dest.unlink(missing_ok=True)
                 except Exception:
@@ -1145,42 +1288,36 @@ def extract_zip_index_stream(probe: dict, output_dir: Path, skip_existing: bool,
             files_done += 1
             total_bytes_uncompressed += written
             next_resume_offset = next_hdr_off
+            shared["out"] = total_bytes_uncompressed
+            shared["files_done"] = files_done
+            shared["safe_offset"] = next_resume_offset
 
-            now = time.time()
+            now = time.monotonic()
             if now - last_save_ts >= 1.5:
                 _flush_resume(False)
                 last_save_ts = now
 
-            if now - last_ui_ts >= 0.25:
-                cur_pos = reader.logical_pos
-                ratio = total_bytes_uncompressed / cur_pos if cur_pos > 0 else 1.0
-                est_final = compressed_total * ratio if compressed_total > 0 else total_uncompressed
-                pbar.set_postfix_str(
-                    f"Out: {fmt_size(total_bytes_uncompressed)} | "
-                    f"Ratio: {ratio:.4f}x | "
-                    f"Est. Total: {fmt_size(est_final)}",
-                    refresh=False,
-                )
-                last_ui_ts = now
-
     except InterruptedError:
         stopped = True
     except Exception as e:
-        tqdm.write(f"  [STREAM ERROR] {e}")
+        log_msg(f"[STREAM ERROR] {e}", "err", quiet, pbar)
         has_errors = True
     finally:
+        em_stop.set()
+        em_thread.join(timeout=1.0)
         if reader is not None:
-            downloaded = reader.downloaded_bytes
             final_pos = reader.logical_pos
             reader.close()
         else:
-            downloaded = 0
             final_pos = start_offset
-        pbar.close()
+        if pbar is not None:
+            pbar.close()
 
-    elapsed = time.time() - t0
-    speed = downloaded / elapsed if elapsed > 0 else 0
+    done_snap, downloaded, _ = meter.snapshot()
+    elapsed = max(0.001, time.monotonic() - t0)
+    speed = int(downloaded / elapsed)
     ok = (not has_errors) and (not stopped)
+    ratio = round(total_bytes_uncompressed / max(1, final_pos), 4) if final_pos else 0.0
 
     if ok:
         if resume_file.exists():
@@ -1191,22 +1328,53 @@ def extract_zip_index_stream(probe: dict, output_dir: Path, skip_existing: bool,
     else:
         _flush_resume(False)
 
+    status_str = "ok" if ok else ("paused" if stopped else "error")
+    emit_json({
+        "type": "progress",
+        "pct": 100.0 if ok else (round(min(100.0, (done_snap / compressed_total) * 100.0), 2) if compressed_total > 0 else 0.0),
+        "done": compressed_total if ok else done_snap,
+        "total": compressed_total,
+        "speed_bps": speed,
+        "eta_s": 0 if ok else None,
+        "out": total_bytes_uncompressed,
+        "ratio": ratio,
+        "est_total": total_bytes_uncompressed if ok else int(compressed_total * ratio),
+        "files_done": files_done,
+        "files_total": len(files_to_get),
+        "safe_offset": next_resume_offset,
+    })
+    emit_json({
+        "type": "done",
+        "status": status_str,
+        "code": 0 if (ok or stopped) else 1,
+        "files_done": files_done,
+        "files_total": len(files_to_get),
+        "downloaded": downloaded,
+        "extracted": total_bytes_uncompressed,
+        "ratio": ratio,
+        "elapsed_s": round(elapsed, 2),
+        "speed_bps": speed,
+        "output_dir": str(output_dir),
+    })
+
     box("  Extraction Complete" if ok else ("  Paused (Resumable)" if stopped else "  Finished with errors"), [
         ("Status", "OK" if ok else ("PAUSED" if stopped else "ERROR")),
         ("Files", f"{files_done:,} / {len(files_to_get):,}"),
         ("Compressed", fmt_size(final_pos)),
         ("Extracted", fmt_size(total_bytes_uncompressed)),
-        ("Final Ratio", f"{(total_bytes_uncompressed / final_pos):.4f}x" if final_pos else "N/A"),
+        ("Final Ratio", f"{ratio:.4f}x" if final_pos else "N/A"),
         ("Time", fmt_duration(elapsed)),
-        ("Speed", f"{fmt_size(int(speed))}/s"),
+        ("Speed", f"{fmt_size(speed)}/s"),
         ("Saved to", str(output_dir)[:38]),
     ])
+    if not ok and not stopped:
+        sys.exit(1)
 
 
 # ─── RAR4/RAR5 & Generic Stream Mode (Parallel Range -> bsdtar) ───────────────
 
 def extract_bsdtar_stream(probe: dict, output_dir: Path, bsdtar: str,
-                          skip_existing: bool, workers: int, quiet: bool) -> None:
+                          skip_existing: bool, workers: int, max_retries: int, quiet: bool) -> None:
     url = probe["url"]
     archive_type = probe["type"]
     is_rar = archive_type in ("rar4", "rar5", "rar")
@@ -1236,18 +1404,19 @@ def extract_bsdtar_stream(probe: dict, output_dir: Path, bsdtar: str,
                 archive_solid = bool(saved.get("solid", False))
                 out_bytes_prev = int(saved.get("extracted_bytes", 0))
                 files_prev = int(saved.get("files_seen", 0))
-                if not quiet:
-                    tqdm.write(f"  [*] Resuming directly from file #{files_prev + 1} ({fmt_size(start_offset)} skipped)...")
+                emit_json({"type": "resume", "offset": start_offset, "files": files_prev, "fmt": rar_fmt})
+                log_msg(f"[*] Resuming directly from file #{files_prev + 1} ({fmt_size(start_offset)} skipped)...", "ckpt", quiet)
 
-    if not quiet:
-        eff_w = workers if (supports_range and compressed_total > 2 * 1024 * 1024) else 1
+    eff_w = workers if (supports_range and compressed_total > 1024 * 1024) else 1
+    if not _JSON_MODE and not quiet:
         tag = f"Parallel {eff_w}x Stream" + (" + RAR Block/File Resume" if is_rar and rar_fmt else "")
         print(f"\n  Mode    : {archive_type.upper()} ({tag})")
         print(f"  Archive : {fmt_size(compressed_total) if compressed_total else 'Unknown size'} compressed")
         print(f"  Output  : {output_dir}\n", flush=True)
+    else:
+        log_msg(f"[*] ParallelRangeStream started: {eff_w} workers · 1 MB chunks · 64 KB live ticker", "ok", quiet)
 
     bsdtar_args = [bsdtar, "-xf", "-", "-C", str(output_dir)]
-    # Only pass -k on fresh/byte-0 run; on mid-archive resume, overwrite just the interrupted file cleanly
     if skip_existing and not resuming:
         bsdtar_args.insert(1, "-k")
 
@@ -1264,15 +1433,13 @@ def extract_bsdtar_stream(probe: dict, output_dir: Path, bsdtar: str,
         **popen_kw,
     )
 
-    err_lines = []
+    pbar = None
 
     def _bsdtar_err():
         for raw in bsdtar_proc.stderr:
             txt = raw.decode("utf-8", errors="replace").strip()
             if txt:
-                err_lines.append(txt)
-                if not quiet:
-                    tqdm.write(f"  [bsdtar] {txt}")
+                log_msg(f"[bsdtar] {txt}", "warn", quiet, pbar)
 
     err_t = threading.Thread(target=_bsdtar_err, daemon=True)
     err_t.start()
@@ -1285,42 +1452,41 @@ def extract_bsdtar_stream(probe: dict, output_dir: Path, bsdtar: str,
         else:
             tracker = RarCheckpointTracker(rar_fmt, start_pos=0, skip_initial=sfx_base + sig_len)
 
-    t0 = time.time()
-    pbar = tqdm(
-        total=compressed_total if compressed_total > 0 else None,
-        unit="B",
-        unit_scale=True,
-        unit_divisor=1024,
-        colour="cyan",
-        desc="  Extracting",
-        leave=True,
-        disable=quiet,
-        mininterval=0.2,
-        bar_format="{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]"
-        if compressed_total > 0 else "{desc}: {n_fmt} [{elapsed}, {rate_fmt}{postfix}]",
-    )
+    t0 = time.monotonic()
+    meter = LiveByteMeter(start_offset=start_offset, total_size=compressed_total)
+    if not _JSON_MODE:
+        pbar = tqdm(
+            total=compressed_total if compressed_total > 0 else None,
+            unit="B", unit_scale=True, unit_divisor=1024,
+            colour="cyan", desc="  Extracting", leave=True, disable=quiet,
+            mininterval=0.1, smoothing=0.15,
+            bar_format="{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]"
+            if compressed_total > 0 else "{desc}: {n_fmt} [{elapsed}, {rate_fmt}{postfix}]",
+        )
+        if start_offset > 0:
+            pbar.update(start_offset)
 
-    if start_offset > 0:
-        pbar.update(start_offset)
+    shared = {"out": out_bytes_prev, "files_done": files_prev, "files_total": None, "safe_offset": start_offset}
+    em_stop, em_thread = start_telemetry_thread(meter, lambda: shared, quiet, pbar)
 
     reader = ParallelRangeStream(
         url, compressed_total, start_offset=start_offset,
         workers=workers, supports_range=supports_range,
-        pbar=pbar, stop_event=_STOP_EVENT,
+        chunk_size=1024 * 1024, max_retries=max_retries,
+        meter=meter, stop_event=_STOP_EVENT, quiet=quiet,
     )
 
-    last_ui_ts = 0.0
     last_save_ts = 0.0
     last_saved_hpos = None
     warned_single_solid = False
     stopped = False
     stream_err = None
 
-    def _flush_rar_resume():
+    def _flush_rar_resume(emit_evt: bool = True):
         if not tracker or tracker.last_safe_hpos is None or tracker.last_safe_hpos <= 0:
             return
         save_resume(resume_file, {
-            "version": 2,
+            "version": 3,
             "type": rar_fmt,
             "archive_id": archive_id,
             "total_size": compressed_total,
@@ -1330,13 +1496,15 @@ def extract_bsdtar_stream(probe: dict, output_dir: Path, bsdtar: str,
             "files_seen": files_prev + tracker.files_seen,
             "sfx_base": sfx_base,
         })
+        if emit_evt:
+            emit_json({"type": "checkpoint", "files": files_prev + tracker.files_seen, "offset": tracker.last_safe_hpos})
 
     try:
-        # When resuming mid-RAR, feed synthesized minimal RAR4/RAR5 header first
         if resuming and rar_fmt in ("rar4", "rar5"):
             wrapper = rar_slice_wrapper(rar_fmt, archive_solid)
             if wrapper:
                 bsdtar_proc.stdin.write(wrapper)
+                log_msg(f"[*] Prepended synthetic {rar_fmt.upper()} main header -> bsdtar stdin pipe", "ok", quiet, pbar)
 
         while True:
             if _STOP_EVENT.is_set():
@@ -1349,34 +1517,24 @@ def extract_bsdtar_stream(probe: dict, output_dir: Path, bsdtar: str,
                 break
             if tracker is not None:
                 tracker.feed(chunk)
+                shared["out"] = out_bytes_prev + tracker.uncompressed_seen
+                shared["files_done"] = files_prev + tracker.files_seen
+                if tracker.last_safe_hpos is not None:
+                    shared["safe_offset"] = tracker.last_safe_hpos
                 if tracker.encrypted_headers and not warned_single_solid:
                     warned_single_solid = True
-                    tqdm.write("  [WARN] Encrypted RAR headers (-hp) detected; cannot track resume offsets.")
+                    log_msg("[WARN] Encrypted RAR headers (-hp) detected; cannot track resume offsets.", "warn", quiet, pbar)
                 if not warned_single_solid and tracker.is_single_solid_block():
                     warned_single_solid = True
-                    tqdm.write("  [INFO] Single solid block detected — cannot resume mid-block if stopped.")
+                    log_msg("[WARN] Single solid block detected — cannot resume mid-block if stopped.", "warn", quiet, pbar)
             bsdtar_proc.stdin.write(chunk)
 
-            now = time.time()
+            now = time.monotonic()
             if tracker is not None and tracker.last_safe_hpos is not None:
                 if tracker.last_safe_hpos != last_saved_hpos and (now - last_save_ts >= 1.0):
-                    _flush_rar_resume()
+                    _flush_rar_resume(True)
                     last_saved_hpos = tracker.last_safe_hpos
                     last_save_ts = now
-
-            if now - last_ui_ts >= 0.25:
-                cur_pos = reader.logical_pos
-                if tracker is not None and tracker.uncompressed_seen > 0:
-                    est_out = out_bytes_prev + tracker.uncompressed_seen
-                    ratio = est_out / cur_pos if cur_pos > 0 else 1.0
-                    est_final = compressed_total * ratio if compressed_total > 0 else est_out
-                    pbar.set_postfix_str(
-                        f"Out: {fmt_size(est_out)} | "
-                        f"Ratio: {ratio:.4f}x | "
-                        f"Est. Total: {fmt_size(est_final)}",
-                        refresh=False,
-                    )
-                last_ui_ts = now
 
     except BrokenPipeError:
         pass
@@ -1384,9 +1542,10 @@ def extract_bsdtar_stream(probe: dict, output_dir: Path, bsdtar: str,
         stopped = True
     except Exception as e:
         stream_err = e
-        tqdm.write(f"  [STREAM ERROR] {e}")
+        log_msg(f"[STREAM ERROR] {e}", "err", quiet, pbar)
     finally:
-        downloaded = reader.downloaded_bytes
+        em_stop.set()
+        em_thread.join(timeout=1.0)
         final_pos = reader.logical_pos
         reader.close()
         try:
@@ -1406,10 +1565,12 @@ def extract_bsdtar_stream(probe: dict, output_dir: Path, bsdtar: str,
         else:
             bsdtar_proc.wait()
         err_t.join(timeout=2)
-        pbar.close()
+        if pbar is not None:
+            pbar.close()
 
-    elapsed = time.time() - t0
-    speed = downloaded / elapsed if elapsed > 0 else 0
+    done_snap, downloaded, _ = meter.snapshot()
+    elapsed = max(0.001, time.monotonic() - t0)
+    speed = int(downloaded / elapsed)
     ok = (not stopped) and (stream_err is None) and (bsdtar_proc.returncode == 0)
 
     if ok:
@@ -1419,19 +1580,49 @@ def extract_bsdtar_stream(probe: dict, output_dir: Path, bsdtar: str,
             except Exception:
                 pass
     elif tracker is not None:
-        _flush_rar_resume()
+        _flush_rar_resume(True)
 
     est_out = (out_bytes_prev + tracker.uncompressed_seen) if tracker is not None else final_pos
-    files_lbl = f"{files_prev + tracker.files_seen:,}" if tracker is not None else "N/A"
+    files_done = (files_prev + tracker.files_seen) if tracker is not None else 0
+    ratio = round(est_out / max(1, final_pos), 4) if final_pos else 0.0
+    status_str = "ok" if ok else ("paused" if stopped else "error")
+
+    emit_json({
+        "type": "progress",
+        "pct": 100.0 if ok else (round(min(100.0, (done_snap / compressed_total) * 100.0), 2) if compressed_total > 0 else 0.0),
+        "done": compressed_total if ok else done_snap,
+        "total": compressed_total,
+        "speed_bps": speed,
+        "eta_s": 0 if ok else None,
+        "out": est_out,
+        "ratio": ratio,
+        "est_total": est_out if ok else int(compressed_total * ratio),
+        "files_done": files_done,
+        "files_total": None,
+        "safe_offset": tracker.last_safe_hpos if (tracker and tracker.last_safe_hpos) else start_offset,
+    })
+    emit_json({
+        "type": "done",
+        "status": status_str,
+        "code": 0 if (ok or stopped) else (bsdtar_proc.returncode or 1),
+        "files_done": files_done,
+        "files_total": None,
+        "downloaded": downloaded,
+        "extracted": est_out,
+        "ratio": ratio,
+        "elapsed_s": round(elapsed, 2),
+        "speed_bps": speed,
+        "output_dir": str(output_dir),
+    })
 
     box("  Extraction Complete" if ok else ("  Paused (Resumable)" if stopped else "  Finished with errors"), [
         ("Status", "OK" if ok else ("PAUSED" if stopped else f"ERROR ({bsdtar_proc.returncode})")),
-        ("Files", files_lbl),
+        ("Files", f"{files_done:,}" if tracker is not None else "N/A"),
         ("Compressed", fmt_size(final_pos)),
         ("Extracted", fmt_size(est_out)),
-        ("Final Ratio", f"{(est_out / final_pos):.4f}x" if final_pos else "N/A"),
+        ("Final Ratio", f"{ratio:.4f}x" if final_pos else "N/A"),
         ("Time", fmt_duration(elapsed)),
-        ("Speed", f"{fmt_size(int(speed))}/s"),
+        ("Speed", f"{fmt_size(speed)}/s"),
         ("Saved to", str(output_dir)[:38]),
     ])
     if not ok and not stopped:
@@ -1441,6 +1632,7 @@ def extract_bsdtar_stream(probe: dict, output_dir: Path, bsdtar: str,
 # ─── CLI Entrypoint ───────────────────────────────────────────────────────────
 
 def main() -> None:
+    global _JSON_MODE
     def_w = default_workers()
     p = argparse.ArgumentParser(
         prog="extract",
@@ -1448,46 +1640,72 @@ def main() -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("url", help="URL of the archive")
-    p.add_argument("output_dir", nargs="?", default="./extracted", help="Output directory (default: ./extracted)")
+    p.add_argument("output_dir", nargs="?", default="./extracted", help="Output directory")
     p.add_argument("--info", "-i", action="store_true", help="Show archive info without extracting (ZIP only)")
     p.add_argument("--skip-existing", "-s", action="store_true", help="Skip existing files & resume from .akg_resume")
     p.add_argument("--workers", "-w", metavar="N", type=int, default=def_w,
-                   help=f"Parallel HTTP Range connections (default: {def_w} auto from CPU)")
+                   help=f"Parallel HTTP Range connections (default: {def_w})")
     p.add_argument("--retry", metavar="N", type=int, default=8, help="Max retries per chunk (default: 8)")
     p.add_argument("--force-zip", action="store_true", help="Force ZIP mode even if not detected")
     p.add_argument("--force-stream", action="store_true", help="Force bsdtar raw stream pipe even for ZIP")
     p.add_argument("--quiet", "-q", action="store_true", help="Suppress progress output")
+    p.add_argument("--json-progress", action="store_true", help="Emit JSONL events for PyWebView UI")
 
     args = p.parse_args()
+    _JSON_MODE = bool(args.json_progress)
     workers = max(1, min(16, args.workers))
+    max_retries = max(1, args.retry)
 
-    if not args.quiet:
+    if _JSON_MODE:
+        _start_stdin_stop_watcher()
+    elif not args.quiet:
         print(BANNER)
 
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    if not args.quiet:
-        print(f"\n  Detecting archive type...")
+    log_msg("[*] Probing remote archive...", "info", args.quiet)
     probe = probe_remote(args.url)
     if args.force_zip:
         probe["type"] = "zip"
 
-    if not args.quiet:
+    eff_w = workers if (probe["supports_range"] and probe["size"] > 1024 * 1024) else 1
+    emit_json({
+        "type": "probe",
+        "fmt": probe["type"],
+        "size": probe["size"],
+        "range": probe["supports_range"],
+        "workers": eff_w,
+        "url": probe["url"],
+    })
+    if not _JSON_MODE and not args.quiet:
         print(f"  Type    : {probe['type'].upper()}")
-        print(f"  Range   : {'YES (parallel ' + str(workers) + 'x)' if probe['supports_range'] else 'NO (single stream)'}", flush=True)
+        print(f"  Range   : {'YES (parallel ' + str(eff_w) + 'x)' if probe['supports_range'] else 'NO (single stream)'}", flush=True)
+    else:
+        r_txt = "HTTP 206 Range YES" if probe["supports_range"] else "single stream"
+        sz_txt = fmt_size(probe["size"]) if probe["size"] > 0 else "unknown size"
+        log_msg(f"[*] Detected {probe['type'].upper()} ({sz_txt}, {r_txt})", "info", args.quiet)
 
     if args.info:
         if probe["type"] != "zip":
-            print("\n  [WARN] --info only works for ZIP. RAR has no unified central index.\n")
+            log_msg("[WARN] --info only works for ZIP. RAR has no unified central index.", "warn", args.quiet)
+            emit_json({"type": "done", "status": "ok", "code": 0, "files_done": 0, "files_total": 0,
+                       "downloaded": 0, "extracted": 0, "ratio": 0.0, "elapsed_s": 0.0, "speed_bps": 0,
+                       "output_dir": str(output_dir)})
             sys.exit(0)
         try:
             sess = make_session()
-            with RemoteZip(probe["url"], session=sess, initial_buffer_size=512 * 1024,
-                           support_suffix_range=False, headers={"User-Agent": DEFAULT_UA}) as z:
+            with RemoteZip(
+                probe["url"], session=sess, initial_buffer_size=512 * 1024,
+                support_suffix_range=False, headers={"User-Agent": DEFAULT_UA},
+            ) as z:
                 entries = [e for e in z.infolist() if not e.filename.endswith("/")]
         except Exception as e:
-            sys.exit(f"\n  [ERROR] {e}\n")
+            log_msg(f"[ERROR] {e}", "err", args.quiet)
+            emit_json({"type": "done", "status": "error", "code": 1, "files_done": 0, "files_total": 0,
+                       "downloaded": 0, "extracted": 0, "ratio": 0.0, "elapsed_s": 0.0, "speed_bps": 0,
+                       "output_dir": str(output_dir)})
+            sys.exit(1)
 
         total_unc = sum(e.file_size for e in entries)
         total_comp = sum(e.compress_size for e in entries)
@@ -1496,12 +1714,33 @@ def main() -> None:
             m = COMPRESSION_NAMES.get(e.compress_type, f"method {e.compress_type}")
             methods[m] = methods.get(m, 0) + 1
 
+        if _JSON_MODE:
+            emit_json({
+                "type": "info_table",
+                "entries": [
+                    {
+                        "name": e.filename,
+                        "method": COMPRESSION_NAMES.get(e.compress_type, f"method {e.compress_type}"),
+                        "size": e.file_size,
+                    }
+                    for e in entries[:2000]
+                ],
+                "truncated": len(entries) > 2000,
+                "total_files": len(entries),
+                "total_comp": total_comp,
+                "total_unc": total_unc,
+                "methods": methods,
+            })
+            emit_json({"type": "done", "status": "ok", "code": 0, "files_done": len(entries),
+                       "files_total": len(entries), "downloaded": 0, "extracted": 0, "ratio": 0.0,
+                       "elapsed_s": 0.0, "speed_bps": 0, "output_dir": str(output_dir)})
+            return
+
         print(f"\n  {'FILE':<60} {'METHOD':<12} {'SIZE':>10}")
         print(f"  {'─' * 60} {'─' * 12} {'─' * 10}")
         for e in entries:
             m = COMPRESSION_NAMES.get(e.compress_type, f"method {e.compress_type}")
             print(f"  {e.filename[:60]:<60} {m:<12} {fmt_size(e.file_size):>10}")
-
         box("  Archive Info", [
             ("Files", f"{len(entries):,}"),
             ("Compressed", fmt_size(total_comp)),
@@ -1511,14 +1750,17 @@ def main() -> None:
         return
 
     if probe["type"] == "zip" and not args.force_stream:
-        extract_zip_index_stream(probe, output_dir, args.skip_existing, workers, args.quiet)
+        extract_zip_index_stream(probe, output_dir, args.skip_existing, workers, max_retries, args.quiet)
     else:
         bsdtar = find_bsdtar()
         if not bsdtar:
-            print("\n  [ERROR] Not found: bsdtar")
-            print("  Place bsdtar.exe in this folder or 'Tools used'.\n")
+            msg = "Not found: bsdtar (place bsdtar.exe in this folder or 'Tools used')."
+            log_msg(f"[ERROR] {msg}", "err", args.quiet)
+            emit_json({"type": "done", "status": "error", "code": 1, "files_done": 0, "files_total": None,
+                       "downloaded": 0, "extracted": 0, "ratio": 0.0, "elapsed_s": 0.0, "speed_bps": 0,
+                       "output_dir": str(output_dir)})
             sys.exit(1)
-        extract_bsdtar_stream(probe, output_dir, bsdtar, args.skip_existing, workers, args.quiet)
+        extract_bsdtar_stream(probe, output_dir, bsdtar, args.skip_existing, workers, max_retries, args.quiet)
 
 
 if __name__ == "__main__":
