@@ -515,6 +515,13 @@ class RarCheckpointTracker:
             self.pos += take
             i += take
             if len(self.hdr_buf) >= need:
+                try:
+                    need = self._needed_bytes()
+                except Exception:
+                    self.enabled = False
+                    return
+                if len(self.hdr_buf) < need:
+                    continue
                 blk = bytes(self.hdr_buf)
                 hstart = self.hdr_start
                 self.hdr_buf.clear()
@@ -1540,6 +1547,9 @@ def extract_bsdtar_stream(probe: dict, output_dir: Path, bsdtar: str,
                 shared["files_done"] = files_prev + tracker.files_seen
                 if tracker.last_safe_hpos is not None:
                     shared["safe_offset"] = tracker.last_safe_hpos
+                if not tracker.enabled and not tracker.eoa_seen and not tracker.encrypted_headers and not warned_single_solid:
+                    warned_single_solid = True
+                    log_msg("[WARN] RAR header tracker stopped (unexpected/corrupt header); resume paused.", "warn", quiet, pbar)
                 if tracker.encrypted_headers and not warned_single_solid:
                     warned_single_solid = True
                     log_msg("[WARN] Encrypted RAR headers (-hp) detected; cannot track resume offsets.", "warn", quiet, pbar)

@@ -696,7 +696,9 @@
     const info = await apiCall("check_resume", out);
     if (info && info.exists) {
       hasResume = true;
-      $("resumeChip").textContent = `.akg_resume · ${info.type} @ ${fmtBytes(info.next_offset)}`;
+      $("resumeChip").textContent = info.next_offset > 0
+        ? `.akg_resume · ${info.type} @ ${fmtBytes(info.next_offset)}`
+        : `.akg_resume · ${info.type} (${info.files} files done)`;
       $("resumeChip").classList.remove("hidden");
     } else {
       hasResume = false;
@@ -770,6 +772,7 @@
     $("pctSub").textContent = "0 files";
     $("detailSub").textContent = "Probing remote archive...";
     $("fmtChip").classList.add("hidden");
+    $("resumeChip").classList.add("hidden");
   }
 
   async function startExtraction() {
