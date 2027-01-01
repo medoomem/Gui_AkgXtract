@@ -17,16 +17,17 @@ https://github.com/user-attachments/assets/85c0ae8a-0600-4bac-9696-a0320c34c575
 
 ## What It Can Do
 
-* **Unpacks as it downloads:** Saves extracted files straight into your destination folder (defaults to `Downloads\AkgXtract`) so you don't need double the free space.
-* **Clean dark-mode desktop app:** Smooth progress bars, a live speed chart, searchable activity logs, and a built-in window to preview the file list before extracting.
+* **Unpacks straight into clean subfolders:** Saves extracted files into an archive-named subfolder inside your destination (defaults to `Downloads\AkgXtract\<Archive Name>\`, with an **Auto Archive Subfolder** switch to turn it off) so you never need double the free space or end up with mixed files.
+* **Clean folder names automatically:** Reads the real archive name even on random-ID links, removes redundant endings like `.part01.rar` and `.com`, and turns dots into spaces while keeping version numbers like `v1.2`.
+* **Clean dark-mode desktop app:** Smooth progress bars, a live speed chart, searchable activity logs, a built-in window to preview the file list before extracting, and a right-click **Cut / Copy / Paste / Select All** menu inside text fields and logs.
 * **Feels like a normal Windows window:** Drag the top bar to snap to the top, sides, or corners of your screen, double-click the top bar to maximize or restore, resize from any edge, or use `Win + Arrow` keys.
 * **Faster downloads:** Splits supported downloads across multiple connections automatically based on your computer (or pick 1–16 yourself). Automatically switches to one connection when a server doesn't allow multiple.
 * **Steady speed & progress tracking:** Shows smooth, easy-to-read download speeds and time remaining without sudden jumps.
-* **Pause & resume (`.akg_resume`):**
+* **Clean, central pause & resume:**
   * Works for **ZIP**, **7Z**, and most **RAR** files.
-  * Saves your progress automatically so you can hit **Stop** and continue later without starting over.
-  * Skips files that are already complete in your folder.
-  * Checks finished ZIP files automatically and removes any damaged files instead of keeping broken ones.
+  * Saves resume data in one central folder (`%LOCALAPPDATA%\AkgXtract\resumes\`) so extracted game folders stay completely clutter-free and multiple paused downloads never overwrite each other.
+  * Matches saved progress by both link and target folder, so refreshed download tokens on the same link still resume cleanly—and old unused saves clear out automatically after 30 days.
+  * Skips files that are already complete in your folder, and checks finished ZIP files automatically to remove damaged files instead of keeping broken ones.
   * *Note:* RAR files packed as one single continuous block and password-protected archives cannot be resumed mid-way (the app will warn you when that happens).
 * **Safety & long folder support:** Blocks files that try to save outside your chosen folder and handles very long Windows folder paths automatically.
 * **Compatibility note:** Website security certificate checks are turned off by default so links from certain hosts and proxies continue to work.
@@ -62,11 +63,11 @@ python gui.py
 # Basic usage (chooses connection count automatically):
 python build2.py "<URL>" [output_folder]
 
-# Resume or skip files that are already unpacked:
-python build2.py "https://example.com/game.zip" "D:\Games\MyGame" --skip-existing
+# Unpack into an auto-named subfolder + resume or skip finished files:
+python build2.py "https://example.com/game.zip" "D:\Games" --subfolder --skip-existing
 
 # Choose a custom number of download connections (1–16):
-python build2.py "https://example.com/game.rar" "D:\Games\MyGame" -s --workers 8
+python build2.py "https://example.com/game.rar" "D:\Games" --subfolder -s --workers 8
 
 # Preview the file list without unpacking (ZIP and 7Z):
 python build2.py "https://example.com/game.7z" --info
@@ -75,7 +76,8 @@ python build2.py "https://example.com/game.7z" --info
 #### Command-Line Options
 | Option | What It Does |
 | :--- | :--- |
-| `--skip-existing`, `-s` | Skip finished files and continue from `.akg_resume` |
+| `--skip-existing`, `-s` | Skip finished files and continue from your saved resume state |
+| `--subfolder` | Automatically unpack into a clean subfolder named after the archive |
 | `--workers N`, `-w N` | Number of simultaneous download connections (default: automatic, 4–12) |
 | `--retry N` | How many times to retry a failed download chunk (default: `8`) |
 | `--info`, `-i` | Show the archive's file list without extracting (ZIP and 7Z) |
