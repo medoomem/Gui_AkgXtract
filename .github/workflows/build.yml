@@ -26,7 +26,7 @@ jobs:
       - name: Install Python Dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install nuitka zstandard requests remotezip tqdm zipfile_deflate64 customtkinter pillow
+          python -m pip install nuitka zstandard requests remotezip tqdm zipfile_deflate64 pywebview
 
       # -------------------------------------------------------------
       # 1. Decode PFX Certificate from GitHub Secrets
@@ -59,12 +59,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # -------------------------------------------------------------
-      # 3. Compile GUI Frontend with Nuitka (Folder Mode + MSVC)
+      # 3. Compile GUI Frontend with Nuitka (PyWebView + WebView2)
       # -------------------------------------------------------------
       - name: Compile GUI Frontend (guiextract.exe)
         shell: powershell
         run: |
-          # Automatically locate downloader_icon.ico if it lives in a subfolder
           if (!(Test-Path "downloader_icon.ico")) {
               $foundIcon = Get-ChildItem -Path . -Filter "downloader_icon.ico" -Recurse | Select-Object -First 1
               if ($foundIcon) {
@@ -78,8 +77,8 @@ jobs:
               "--assume-yes-for-downloads",
               "--msvc=latest",
               "--windows-console-mode=disable",
-              "--enable-plugin=tk-inter",
-              "--include-package-data=customtkinter",
+              "--include-data-dir=web=web",
+              "--nofollow-import-to=PyQt5,PyQt6,PySide2,PySide6,qtpy,gi,cefpython3",
               "--output-dir=build_gui",
               "--output-filename=guiextract.exe"
           )
@@ -102,14 +101,30 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path "dist\guiextract\backend" | Out-Null
 
-          # Copy GUI files
+          # Copy GUI files + web/ assets
           Copy-Item -Path "build_gui\gui.dist\*" -Destination "dist\guiextract\" -Recurse -Force
+          if (!(Test-Path "dist\guiextract\web\index.html")) {
+              New-Item -ItemType Directory -Force -Path "dist\guiextract\web" | Out-Null
+              Copy-Item -Path "web\*" -Destination "dist\guiextract\web\" -Recurse -Force
+          }
           Copy-Item -Path "downloader_icon.ico" -Destination "dist\guiextract\" -Force -ErrorAction SilentlyContinue
+
+          # Safety net: ensure WebView2Loader.dll is present for pywebview Edge WebView2
+          $wvLoader = Get-ChildItem -Path "dist\guiextract" -Filter "WebView2Loader.dll" -Recurse | Select-Object -First 1
+          if (-not $wvLoader) {
+              $pkgLoader = python -c "import webview, pathlib; p = pathlib.Path(webview.__file__).parent; hits = list(p.rglob('WebView2Loader.dll')); x64 = [h for h in hits if 'x64' in str(h).lower()]; print(x64[0] if x64 else (hits[0] if hits else ''))"
+              if ($pkgLoader -and (Test-Path $pkgLoader)) {
+                  Write-Host "Copying WebView2Loader.dll from $pkgLoader"
+                  Copy-Item $pkgLoader -Destination "dist\guiextract\WebView2Loader.dll" -Force
+              } else {
+                  Write-Host "[WARN] WebView2Loader.dll not found in webview package."
+              }
+          }
 
           # Copy Backend files into backend/ subfolder
           Copy-Item -Path "build_backend\build2.dist\*" -Destination "dist\guiextract\backend\" -Recurse -Force
 
-          # Copy MSYS binaries and DLLs (bsdtar.exe, msys-*.dll, etc.) into backend/
+          # Copy MSYS binaries and DLLs (bsdtar.exe, msys-*.dll) into backend/
           if (Test-Path "Tools used") {
               Copy-Item -Path "Tools used\*" -Destination "dist\guiextract\backend\" -Recurse -Force
           }
@@ -167,7 +182,7 @@ jobs:
           $tagVersion = if ($env:GITHUB_REF -like "refs/tags/*") {
               $env:GITHUB_REF_NAME.TrimStart('v')
           } else {
-              "2.0.0"
+              "3.0.0"
           }
           Write-Host "Building installer version: $tagVersion"
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DMyAppVersion="$tagVersion" script.iss

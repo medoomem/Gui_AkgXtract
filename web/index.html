@@ -1,0 +1,940 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AkgXtract v3</title>
+<style>
+  :root {
+    --bg: #060910;
+    --shell: #0a0f1c;
+    --panel: #0d1322;
+    --panel-2: #11182b;
+    --raised: #151f33;
+    --border: #1e2d45;
+    --border-bright: #2a3e5e;
+
+    --cyan: #00f0ff;
+    --violet: #a78bfa;
+    --emerald: #10b981;
+    --emerald-dim: rgba(16, 185, 129, 0.12);
+    --amber: #fbbf24;
+    --rose: #f43f5e;
+    --rose-dim: rgba(244, 63, 94, 0.14);
+
+    --text: #f1f5f9;
+    --sub: #94a3b8;
+    --muted: #64748b;
+    --track: #182235;
+    --mono: "Cascadia Code", "Consolas", ui-monospace, SFMono-Regular, Menlo, monospace;
+    --sans: "Segoe UI Variable", "Segoe UI", Inter, system-ui, -apple-system, sans-serif;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    background:
+      radial-gradient(ellipse 70% 45% at 15% 0%, rgba(0, 240, 255, 0.06), transparent 60%),
+      radial-gradient(ellipse 55% 45% at 90% 100%, rgba(139, 92, 246, 0.08), transparent 65%),
+      var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #263651; border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: #3b5278; }
+
+  .app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+    border: 1px solid #1b2a44;
+    overflow: hidden;
+  }
+
+  /* Titlebar */
+  .titlebar {
+    height: 46px;
+    flex-shrink: 0;
+    background: rgba(10, 15, 28, 0.96);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-left: 14px;
+    user-select: none;
+  }
+  .titlebar button, .titlebar .no-drag {
+  }
+  .brand { display: flex; align-items: center; gap: 10px; flex-shrink: 0; cursor: default; }
+  .drag-spacer { flex: 1; height: 100%; cursor: default; }
+  .brand-icon {
+    width: 26px; height: 26px; border-radius: 7px;
+    display: grid; place-items: center;
+    background: linear-gradient(135deg, rgba(0, 240, 255, 0.2), rgba(109, 40, 217, 0.25));
+    border: 1px solid rgba(0, 240, 255, 0.45);
+    color: var(--cyan); font-size: 14px; font-weight: 800;
+  }
+  .brand-name { font-size: 13.5px; font-weight: 800; letter-spacing: 0.5px; }
+  .version-pill {
+    font-family: var(--mono); font-size: 10px; font-weight: 700;
+    padding: 2px 7px; border-radius: 5px;
+    background: var(--raised); border: 1px solid var(--border-bright); color: var(--sub);
+  }
+  .title-right { display: flex; align-items: center; height: 100%; }
+  .mode-pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    height: 25px; padding: 0 11px; margin-right: 12px;
+    border-radius: 99px; font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+    border: 1px solid var(--border-bright); background: var(--panel-2); color: var(--sub);
+    transition: all 0.2s ease;
+  }
+  .mode-pill .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  .mode-pill.running { border-color: rgba(0, 240, 255, 0.5); background: rgba(0, 240, 255, 0.08); color: #a5f3fc; }
+  .mode-pill.running .dot { background: var(--cyan); box-shadow: 0 0 8px var(--cyan); animation: pulse 1.2s ease-in-out infinite; }
+  .mode-pill.paused { border-color: rgba(251, 191, 36, 0.45); background: rgba(251, 191, 36, 0.08); color: #fde68a; }
+  .mode-pill.paused .dot { background: var(--amber); }
+  .mode-pill.done { border-color: rgba(16, 185, 129, 0.5); background: var(--emerald-dim); color: #6ee7b7; }
+  .mode-pill.done .dot { background: var(--emerald); }
+  .mode-pill.error { border-color: rgba(244, 63, 94, 0.5); background: var(--rose-dim); color: #fda4af; }
+  .mode-pill.error .dot { background: var(--rose); }
+  @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.8); } }
+
+  .win-controls { display: flex; height: 100%; border-left: 1px solid var(--border); }
+  .win-btn {
+    width: 44px; height: 100%; background: transparent; border: none; color: var(--sub);
+    cursor: pointer; display: grid; place-items: center; transition: background 0.14s, color 0.14s;
+  }
+  .win-btn:hover { background: #18233a; color: #fff; }
+  .win-btn.close:hover { background: #e11d48; color: #fff; }
+
+  /* Workspace */
+  .workspace {
+    flex: 1; min-height: 0;
+    display: grid; grid-template-columns: minmax(340px, 38%) 1fr;
+    gap: 18px; padding: 16px 18px 14px; overflow: hidden;
+  }
+  .col { display: flex; flex-direction: column; min-height: 0; gap: 12px; }
+  .sec-hdr {
+    display: flex; align-items: center; gap: 10px;
+    font-size: 10px; font-weight: 800; letter-spacing: 0.9px; color: var(--sub); text-transform: uppercase;
+  }
+  .sec-hdr::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+
+  .card {
+    background: linear-gradient(180deg, rgba(16, 23, 40, 0.92), rgba(12, 18, 32, 0.96));
+    border: 1px solid var(--border); border-radius: 11px; padding: 12px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+  }
+  .input-row { display: flex; gap: 8px; align-items: center; }
+  .field {
+    flex: 1; min-width: 0; height: 37px; border-radius: 8px;
+    border: 1px solid var(--border-bright); background: var(--raised);
+    color: var(--text); padding: 0 11px; font-family: var(--mono); font-size: 11.5px; outline: none;
+    transition: border-color 0.16s, box-shadow 0.16s;
+  }
+  .field:focus { border-color: var(--cyan); box-shadow: 0 0 0 3px rgba(0, 240, 255, 0.12); }
+  .field::placeholder { color: #526480; }
+
+  .btn {
+    height: 37px; padding: 0 13px; border-radius: 8px;
+    border: 1px solid var(--border-bright); background: var(--raised);
+    color: var(--text); font-size: 12px; font-weight: 700; cursor: pointer;
+    transition: all 0.15s ease; white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) { background: #1e2b45; border-color: #3a5178; }
+  .btn:disabled { opacity: 0.42; cursor: not-allowed; }
+  .btn-paste { color: var(--cyan); border-color: rgba(0, 240, 255, 0.35); }
+  .btn-browse {
+    background: linear-gradient(135deg, #6d28d9, #7c3aed);
+    border-color: rgba(167, 139, 250, 0.45); color: #fff;
+  }
+  .btn-browse:hover:not(:disabled) { filter: brightness(1.08); background: linear-gradient(135deg, #6d28d9, #7c3aed); }
+  .btn-icon { width: 37px; padding: 0; display: grid; place-items: center; color: var(--sub); }
+
+  .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+  .chip {
+    font-family: var(--mono); font-size: 10px; font-weight: 700;
+    padding: 3px 8px; border-radius: 6px;
+    border: 1px solid var(--border-bright); background: #10192b; color: var(--sub);
+  }
+  .chip.cyan { color: #67e8f9; border-color: rgba(0, 240, 255, 0.32); background: rgba(0, 240, 255, 0.08); }
+  .chip.emerald { color: #6ee7b7; border-color: rgba(16, 185, 129, 0.35); background: rgba(16, 185, 129, 0.1); }
+  .chip.hidden { display: none; }
+
+  /* Options */
+  .opt-card { display: flex; flex-direction: column; gap: 8px; }
+  .toggle-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 10px; border-radius: 8px;
+    background: #10192a; border: 1px solid var(--border);
+    cursor: pointer; transition: border-color 0.15s;
+  }
+  .toggle-row:hover { border-color: var(--border-bright); }
+  .toggle-row.highlight { background: rgba(16, 185, 129, 0.07); border-color: rgba(16, 185, 129, 0.32); }
+  .toggle-row.highlight .t-label { color: #6ee7b7; font-weight: 700; }
+  .toggle-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .t-label { font-size: 11.5px; color: #cbd5e1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .switch { position: relative; width: 34px; height: 18px; flex-shrink: 0; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider { position: absolute; inset: 0; background: #24324a; border-radius: 99px; transition: background 0.18s; }
+  .slider::before {
+    content: ""; position: absolute; width: 12px; height: 12px; left: 3px; top: 3px;
+    border-radius: 50%; background: #94a3b8; transition: transform 0.18s, background 0.18s;
+  }
+  .switch input:checked + .slider { background: var(--cyan); }
+  .toggle-row.highlight .switch input:checked + .slider { background: var(--emerald); }
+  .switch input:checked + .slider::before { transform: translateX(16px); background: #041510; }
+
+  .workers-row { display: flex; align-items: center; justify-content: space-between; padding: 4px 2px 0; font-size: 12px; color: var(--sub); }
+  select.field-sm {
+    height: 30px; min-width: 126px; border-radius: 7px;
+    border: 1px solid var(--border-bright); background: var(--raised);
+    color: var(--text); padding: 0 10px; font-family: var(--mono); font-size: 11.5px; outline: none; cursor: pointer;
+  }
+  .engine-note {
+    margin-top: 2px; padding: 9px 10px; border-radius: 8px;
+    background: #09101f; border: 1px solid #1b2c47;
+    font-family: var(--mono); font-size: 10px; line-height: 1.55; color: var(--sub);
+  }
+  .engine-note strong { color: var(--cyan); }
+
+  /* Action Buttons */
+  .actions { margin-top: auto; display: flex; gap: 10px; padding-top: 12px; }
+  .btn-start {
+    flex: 1; height: 50px; border: none; border-radius: 10px;
+    background: linear-gradient(90deg, #00d2e6, var(--cyan));
+    color: #041019; font-size: 13.5px; font-weight: 900; letter-spacing: 0.6px;
+    cursor: pointer; box-shadow: 0 6px 20px rgba(0, 240, 255, 0.22);
+    transition: transform 0.12s, filter 0.15s, box-shadow 0.15s;
+  }
+  .btn-start:hover:not(:disabled) { filter: brightness(1.06); box-shadow: 0 8px 26px rgba(0, 240, 255, 0.34); }
+  .btn-start:active:not(:disabled) { transform: translateY(1px); }
+  .btn-start:disabled { background: var(--raised); color: var(--muted); box-shadow: none; cursor: not-allowed; }
+  .btn-stop {
+    width: 106px; height: 50px; border-radius: 10px;
+    background: var(--rose-dim); border: 1px solid rgba(244, 63, 94, 0.55);
+    color: #fda4af; font-size: 13px; font-weight: 800; letter-spacing: 0.5px;
+    cursor: pointer; transition: all 0.15s;
+  }
+  .btn-stop:hover:not(:disabled) { background: var(--rose); color: #fff; }
+  .btn-stop:disabled { background: var(--raised); border-color: var(--border); color: var(--muted); cursor: not-allowed; }
+
+  /* Metrics */
+  .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .stat-card {
+    position: relative; overflow: hidden;
+    background: linear-gradient(180deg, rgba(16, 23, 40, 0.94), rgba(11, 16, 29, 0.96));
+    border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px 10px 17px;
+  }
+  .stat-card::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--accent, var(--cyan)); }
+  .stat-label { font-size: 9.8px; font-weight: 800; letter-spacing: 0.8px; color: var(--muted); text-transform: uppercase; }
+  .stat-bottom { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-top: 3px; }
+  .stat-val { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 21px; font-weight: 800; color: var(--accent, var(--cyan)); }
+  .stat-sub { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 10px; color: var(--muted); }
+
+  /* Sparkline */
+  .spark-card { padding: 10px 13px; }
+  .spark-hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 10px; }
+  .spark-title { font-weight: 800; letter-spacing: 0.7px; color: var(--sub); text-transform: uppercase; }
+  .spark-meta { font-family: var(--mono); font-variant-numeric: tabular-nums; color: #67e8f9; }
+  .spark-svg { width: 100%; height: 64px; display: block; }
+
+  /* Progress Bars */
+  .prog-card { display: flex; flex-direction: column; gap: 11px; padding: 12px 14px; }
+  .prog-top { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 5px; }
+  .prog-title { font-size: 11.5px; font-weight: 800; letter-spacing: 0.3px; }
+  .prog-pct { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 13px; font-weight: 800; color: var(--cyan); }
+  .prog-pct.violet { color: var(--violet); }
+  .bar-track { height: 10px; border-radius: 99px; background: var(--track); overflow: hidden; }
+  .bar-track.thin { height: 8px; }
+  .bar-fill {
+    height: 100%; width: 100%; border-radius: 99px;
+    transform-origin: left center; transform: scaleX(0); will-change: transform;
+    background: linear-gradient(90deg, #06b6d4, var(--cyan));
+    transition: transform 0.09s linear;
+  }
+  .bar-fill.violet { background: linear-gradient(90deg, #7c3aed, var(--violet)); }
+  .prog-detail { margin-top: 4px; font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 10.2px; color: var(--sub); }
+
+  /* Console Log */
+  .log-card { flex: 1; min-height: 120px; display: flex; flex-direction: column; padding: 9px 11px; overflow: hidden; }
+  .log-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 7px; flex-wrap: wrap; }
+  .log-title { font-size: 10px; font-weight: 800; letter-spacing: 0.7px; color: var(--sub); text-transform: uppercase; }
+  .log-tools { display: flex; align-items: center; gap: 5px; }
+  .pill-btn {
+    border: 1px solid var(--border); background: #121a2d; color: var(--sub);
+    font-size: 10px; font-weight: 700; padding: 3px 8px; border-radius: 5px;
+    cursor: pointer; transition: all 0.14s;
+  }
+  .pill-btn:hover { color: #fff; border-color: var(--border-bright); }
+  .pill-btn.active { background: rgba(0, 240, 255, 0.14); border-color: rgba(0, 240, 255, 0.4); color: #67e8f9; }
+  .log-search {
+    height: 22px; width: 128px; border-radius: 5px;
+    border: 1px solid var(--border); background: #080d18; color: var(--text);
+    padding: 0 7px; font-family: var(--mono); font-size: 10px; outline: none;
+  }
+  .log-search:focus { border-color: rgba(0, 240, 255, 0.45); }
+  .log-body {
+    flex: 1; min-height: 0; overflow-y: auto;
+    background: #060a13; border: 1px solid #162238; border-radius: 7px;
+    padding: 8px 10px; font-family: var(--mono); font-size: 10.5px; line-height: 1.55; user-select: text;
+  }
+  .log-line { white-space: pre-wrap; word-break: break-word; }
+  .log-line.info { color: #67e8f9; }
+  .log-line.ok { color: #6ee7b7; }
+  .log-line.warn { color: #fde68a; }
+  .log-line.err { color: #fda4af; }
+  .log-line.ckpt { color: #c4b5fd; }
+  .log-line.muted { color: #94a3b8; }
+
+  /* Statusbar */
+  .statusbar {
+    height: 30px; flex-shrink: 0; border-top: 1px solid var(--border); background: var(--shell);
+    padding: 0 14px; display: flex; align-items: center; justify-content: space-between;
+    font-family: var(--mono); font-size: 10px; color: var(--muted); user-select: none;
+  }
+  .status-left { display: flex; align-items: center; gap: 7px; color: var(--sub); }
+  .status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--emerald); }
+
+  /* Info Table Modal */
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(4, 7, 14, 0.78); backdrop-filter: blur(4px);
+    display: none; place-items: center; z-index: 200; padding: 24px;
+  }
+  .modal-bg.open { display: grid; }
+  .modal {
+    width: min(860px, 95vw); max-height: 82vh;
+    display: flex; flex-direction: column;
+    background: #0c1220; border: 1px solid var(--border-bright); border-radius: 12px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6); overflow: hidden;
+  }
+  .modal-hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 16px; border-bottom: 1px solid var(--border); background: #0a0f1c;
+  }
+  .modal-title { font-size: 13px; font-weight: 800; color: var(--text); }
+  .modal-body { overflow-y: auto; flex: 1; padding: 12px 16px; }
+  .info-table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 11px; }
+  .info-table th {
+    text-align: left; color: var(--muted); font-weight: 700; padding: 6px 8px;
+    border-bottom: 1px solid var(--border); position: sticky; top: -12px; background: #0c1220;
+  }
+  .info-table td { padding: 5px 8px; border-bottom: 1px solid #152035; color: #cbd5e1; }
+  .info-table td.num { text-align: right; color: #67e8f9; white-space: nowrap; }
+
+  /* Resize Handles */
+  .rh { position: fixed; z-index: 99; }
+  .rh-n { top: 0; left: 8px; right: 8px; height: 5px; cursor: ns-resize; }
+  .rh-s { bottom: 0; left: 8px; right: 8px; height: 5px; cursor: ns-resize; }
+  .rh-w { left: 0; top: 8px; bottom: 8px; width: 5px; cursor: ew-resize; }
+  .rh-e { right: 0; top: 8px; bottom: 8px; width: 5px; cursor: ew-resize; }
+  .rh-nw { top: 0; left: 0; width: 10px; height: 10px; cursor: nwse-resize; }
+  .rh-ne { top: 0; right: 0; width: 10px; height: 10px; cursor: nesw-resize; }
+  .rh-sw { bottom: 0; left: 0; width: 10px; height: 10px; cursor: nesw-resize; }
+  .rh-se { bottom: 0; right: 0; width: 10px; height: 10px; cursor: nwse-resize; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="titlebar">
+    <div class="brand" onmousedown="if(event.button===0) resizeWin(2)" ondblclick="apiCall('toggle_maximize')">
+      <div class="brand-icon">⬡</div>
+      <span class="brand-name">AKGXTRACT</span>
+      <span class="version-pill">v3.0</span>
+    </div>
+    <div class="drag-spacer" onmousedown="if(event.button===0) resizeWin(2)" ondblclick="apiCall('toggle_maximize')"></div>
+    <div class="title-right no-drag">
+      <div id="modePill" class="mode-pill">
+        <span class="dot"></span>
+        <span id="modeText">READY</span>
+      </div>
+      <div class="win-controls">
+        <button class="win-btn" title="Minimize" onclick="apiCall('minimize')">
+          <svg width="11" height="11" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.3"><line x1="1" y1="6" x2="11" y2="6"/></svg>
+        </button>
+        <button class="win-btn" title="Maximize" onclick="apiCall('toggle_maximize')">
+          <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="1.5" y="1.5" width="9" height="9"/></svg>
+        </button>
+        <button class="win-btn close" title="Close" onclick="apiCall('close')">
+          <svg width="11" height="11" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.3"><line x1="2" y1="2" x2="10" y2="10"/><line x1="10" y1="2" x2="2" y2="10"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="col">
+      <div>
+        <div class="sec-hdr">Source Archive URL</div>
+        <div class="card" style="margin-top:8px;">
+          <div class="input-row">
+            <input id="urlInput" class="field" type="text" placeholder="Paste direct download URL (ZIP, RAR, TAR, 7Z...)" />
+            <button class="btn btn-paste" onclick="pasteUrl()">Paste</button>
+          </div>
+          <div class="chip-row">
+            <span id="fmtChip" class="chip cyan hidden"></span>
+            <span id="resumeChip" class="chip emerald hidden"></span>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="sec-hdr">Target Destination</div>
+        <div class="card" style="margin-top:8px;">
+          <div class="input-row">
+            <input id="outInput" class="field" type="text" placeholder="Output folder..." onchange="checkResume()" />
+            <button class="btn btn-browse" onclick="browseFolder()">Browse</button>
+            <button class="btn btn-icon" title="Open Output Folder" onclick="openFolder()">↗</button>
+          </div>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;flex:1;min-height:0;">
+        <div class="sec-hdr">Engine &amp; Options</div>
+        <div class="card opt-card" style="margin-top:8px;">
+          <label class="toggle-row highlight">
+            <span class="t-label">Skip Existing / Auto-Resume (.akg_resume)</span>
+            <span class="switch"><input id="optSkip" type="checkbox" checked onchange="syncStartLabel()" /><span class="slider"></span></span>
+          </label>
+
+          <div class="toggle-grid">
+            <label class="toggle-row">
+              <span class="t-label">Force Raw Stream</span>
+              <span class="switch"><input id="optStream" type="checkbox" /><span class="slider"></span></span>
+            </label>
+            <label class="toggle-row">
+              <span class="t-label">Force ZIP Mode</span>
+              <span class="switch"><input id="optZip" type="checkbox" /><span class="slider"></span></span>
+            </label>
+          </div>
+
+          <label class="toggle-row">
+            <span class="t-label">Inspect Archive Info Only (--info)</span>
+            <span class="switch"><input id="optInfo" type="checkbox" /><span class="slider"></span></span>
+          </label>
+
+          <div class="workers-row">
+            <span>Parallel Connections</span>
+            <select id="optWorkers" class="field-sm">
+              <option value="0" selected>Auto</option>
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="4">4</option>
+              <option value="6">6</option>
+              <option value="8">8</option>
+              <option value="12">12</option>
+              <option value="16">16</option>
+            </select>
+          </div>
+
+          <div class="engine-note">
+            <strong>⚡ ParallelRangeStream</strong> (live 64 KB counter · 1.8 s EMA)<br/>
+            • ZIP/ZIP64 Index-First · CRC32 · Deflate64 · Zstd · BZip2<br/>
+            • RAR4/RAR5 On-the-Fly Tracker · synthetic header resume
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="startBtn" class="btn-start" onclick="startExtraction()">▶  START EXTRACTION</button>
+          <button id="stopBtn" class="btn-stop" onclick="stopExtraction()" disabled>■  STOP</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="col">
+      <div>
+        <div class="sec-hdr">Live Metrics</div>
+        <div class="metrics" style="margin-top:8px;">
+          <div class="stat-card" style="--accent: var(--cyan);">
+            <div class="stat-label">Speed (1.8 s EMA)</div>
+            <div class="stat-bottom">
+              <span id="valSpeed" class="stat-val">—</span>
+              <span id="subPeak" class="stat-sub">peak —</span>
+            </div>
+          </div>
+          <div class="stat-card" style="--accent: var(--amber);">
+            <div class="stat-label">ETA Remaining</div>
+            <div class="stat-bottom">
+              <span id="valEta" class="stat-val">—</span>
+              <span id="subElapsed" class="stat-sub">elapsed 00:00</span>
+            </div>
+          </div>
+          <div class="stat-card" style="--accent: var(--violet);">
+            <div class="stat-label">Compression Ratio</div>
+            <div class="stat-bottom">
+              <span id="valRatio" class="stat-val">—</span>
+              <span id="subEst" class="stat-sub">est —</span>
+            </div>
+          </div>
+          <div class="stat-card" style="--accent: var(--emerald);">
+            <div class="stat-label">Disk Extracted</div>
+            <div class="stat-bottom">
+              <span id="valDisk" class="stat-val">—</span>
+              <span id="subFiles" class="stat-sub">0 files</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card spark-card">
+        <div class="spark-hdr">
+          <span class="spark-title">Throughput Graph (Live 60 Samples)</span>
+          <span id="sparkMeta" class="spark-meta">AVG —  ·  PEAK —</span>
+        </div>
+        <svg class="spark-svg" viewBox="0 0 600 64" preserveAspectRatio="none">
+          <defs>
+            <linearGradient id="sg" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#00f0ff" stop-opacity="0.34"/>
+              <stop offset="100%" stop-color="#00f0ff" stop-opacity="0.01"/>
+            </linearGradient>
+          </defs>
+          <line x1="0" y1="16" x2="600" y2="16" stroke="#182438" stroke-dasharray="3 4"/>
+          <line x1="0" y1="40" x2="600" y2="40" stroke="#182438" stroke-dasharray="3 4"/>
+          <line x1="0" y1="63" x2="600" y2="63" stroke="#1e2d45"/>
+          <path id="sparkArea" d="" fill="url(#sg)" />
+          <polyline id="sparkLine" points="" fill="none" stroke="#00f0ff" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+        </svg>
+      </div>
+
+      <div class="card prog-card">
+        <div>
+          <div class="prog-top">
+            <span class="prog-title">STREAM &amp; EXTRACTION</span>
+            <span id="pctMain" class="prog-pct">0.0%</span>
+          </div>
+          <div class="bar-track"><div id="barMain" class="bar-fill"></div></div>
+          <div id="detailMain" class="prog-detail">Idle</div>
+        </div>
+        <div>
+          <div class="prog-top">
+            <span id="titleSub" class="prog-title">CHECKPOINT / FILE STATUS</span>
+            <span id="pctSub" class="prog-pct violet">0 files</span>
+          </div>
+          <div class="bar-track thin"><div id="barSub" class="bar-fill violet"></div></div>
+          <div id="detailSub" class="prog-detail">Waiting for archive...</div>
+        </div>
+      </div>
+
+      <div class="card log-card">
+        <div class="log-hdr">
+          <span class="log-title">Console Logs (JSONL Stream)</span>
+          <div class="log-tools">
+            <button class="pill-btn active" data-f="all" onclick="setFilter('all', this)">All</button>
+            <button class="pill-btn" data-f="info" onclick="setFilter('info', this)">Info</button>
+            <button class="pill-btn" data-f="warn" onclick="setFilter('warn', this)">Warn</button>
+            <input id="logSearch" class="log-search" type="text" placeholder="filter logs..." oninput="renderLogs()" />
+            <button class="pill-btn" onclick="copyLogs()">Copy</button>
+            <button class="pill-btn" onclick="clearLogs()">Clear</button>
+          </div>
+        </div>
+        <div id="logBody" class="log-body"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="statusbar">
+    <div class="status-left">
+      <span class="status-dot"></span>
+      <span id="statusLeft">Initializing...</span>
+    </div>
+    <span id="statusMid">Workers: Auto</span>
+    <span id="statusRight">backend/akgxtract.exe</span>
+  </footer>
+</div>
+
+<!-- Archive Info Modal (for --info) -->
+<div id="infoModal" class="modal-bg" onclick="closeInfoModal()">
+  <div class="modal" onclick="event.stopPropagation()">
+    <div class="modal-hdr">
+      <span id="infoModalTitle" class="modal-title">Archive Contents</span>
+      <button class="pill-btn" onclick="closeInfoModal()">Close</button>
+    </div>
+    <div class="modal-body">
+      <table class="info-table">
+        <thead><tr><th>File</th><th>Method</th><th style="text-align:right">Size</th></tr></thead>
+        <tbody id="infoTableBody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- Win32 Resize Handles (HTLEFT=10, HTRIGHT=11, HTTOP=12, HTTOPLEFT=13, HTTOPRIGHT=14, HTBOTTOM=15, HTBOTTOMLEFT=16, HTBOTTOMRIGHT=17) -->
+<div class="rh rh-n" onmousedown="if(event.button===0) resizeWin(12)"></div>
+<div class="rh rh-s" onmousedown="if(event.button===0) resizeWin(15)"></div>
+<div class="rh rh-w" onmousedown="if(event.button===0) resizeWin(10)"></div>
+<div class="rh rh-e" onmousedown="if(event.button===0) resizeWin(11)"></div>
+<div class="rh rh-nw" onmousedown="if(event.button===0) resizeWin(13)"></div>
+<div class="rh rh-ne" onmousedown="if(event.button===0) resizeWin(14)"></div>
+<div class="rh rh-sw" onmousedown="if(event.button===0) resizeWin(16)"></div>
+<div class="rh rh-se" onmousedown="if(event.button===0) resizeWin(17)"></div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const MAX_LOGS = 1000;
+
+  let logs = [];
+  let logFilter = "all";
+  let running = false;
+  let hasResume = false;
+  let autoW = 8;
+  let runStartMs = 0;
+  let peakBps = 0;
+  let samples = [];
+  let lastSparkMs = 0;
+  let elapsedTimer = null;
+
+  function hasApi() {
+    return Boolean(window.pywebview && window.pywebview.api);
+  }
+  function apiCall(method, ...args) {
+    if (!hasApi() || typeof window.pywebview.api[method] !== "function") return Promise.resolve(null);
+    return window.pywebview.api[method](...args);
+  }
+  function resizeWin(ht) { apiCall("start_resize", ht); }
+
+  function fmtBytes(b) {
+    if (!b || b <= 0) return "0 B";
+    if (b >= 1024 ** 3) return (b / 1024 ** 3).toFixed(2) + " GB";
+    if (b >= 1024 ** 2) return (b / 1024 ** 2).toFixed(1) + " MB";
+    if (b >= 1024) return (b / 1024).toFixed(0) + " KB";
+    return Math.round(b) + " B";
+  }
+  function fmtSpeed(bps) {
+    if (!bps || bps <= 0) return "0.0 MB/s";
+    if (bps >= 1024 ** 2) return (bps / 1024 ** 2).toFixed(1) + " MB/s";
+    if (bps >= 1024) return (bps / 1024).toFixed(0) + " KB/s";
+    return Math.round(bps) + " B/s";
+  }
+  function fmtTime(s) {
+    if (s == null || !isFinite(s) || s < 0) return "—";
+    s = Math.floor(s);
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    const mm = String(m).padStart(2, "0");
+    const ss = String(sec).padStart(2, "0");
+    return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+  }
+
+  function setMode(cls, text) {
+    const p = $("modePill");
+    p.className = "mode-pill" + (cls ? " " + cls : "");
+    $("modeText").textContent = text;
+  }
+
+  function addLog(level, msg) {
+    logs.push({ level: level || "muted", msg: String(msg || "") });
+    if (logs.length > MAX_LOGS) logs.splice(0, logs.length - MAX_LOGS);
+    renderLogs();
+  }
+  function setFilter(f, btn) {
+    logFilter = f;
+    document.querySelectorAll("[data-f]").forEach(el => el.classList.toggle("active", el === btn));
+    renderLogs();
+  }
+  function renderLogs() {
+    const q = $("logSearch").value.trim().toLowerCase();
+    const box = $("logBody");
+    const keepBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 28;
+    const frag = document.createDocumentFragment();
+    for (const item of logs) {
+      if (logFilter === "info" && !["info", "ok", "ckpt", "muted"].includes(item.level)) continue;
+      if (logFilter === "warn" && !["warn", "err"].includes(item.level)) continue;
+      if (q && !item.msg.toLowerCase().includes(q)) continue;
+      const div = document.createElement("div");
+      div.className = "log-line " + item.level;
+      div.textContent = item.msg;
+      frag.appendChild(div);
+    }
+    box.innerHTML = "";
+    box.appendChild(frag);
+    if (keepBottom) box.scrollTop = box.scrollHeight;
+  }
+  function clearLogs() { logs = []; renderLogs(); }
+  function copyLogs() {
+    const txt = logs.map(l => l.msg).join("\n");
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).catch(() => {});
+    }
+    addLog("ok", "[ui] Copied console logs to clipboard.");
+  }
+
+  function drawSparkline() {
+    if (samples.length < 2) return;
+    const maxV = Math.max(10, ...samples) * 1.12;
+    const step = 600 / 59;
+    const offset = 60 - samples.length;
+    const pts = samples.map((v, i) => {
+      const x = ((i + offset) * step).toFixed(1);
+      const y = (62 - (v / maxV) * 56).toFixed(1);
+      return `${x},${y}`;
+    });
+    $("sparkLine").setAttribute("points", pts.join(" "));
+    const firstX = (offset * step).toFixed(1);
+    $("sparkArea").setAttribute("d", `M${firstX},63 L${pts.join(" L")} L600,63 Z`);
+    const avg = samples.reduce((a, b) => a + b, 0) / samples.length;
+    $("sparkMeta").textContent = `AVG ${avg.toFixed(1)} MB/s  ·  PEAK ${(peakBps / 1024 ** 2).toFixed(1)} MB/s`;
+  }
+
+  function syncStartLabel() {
+    if (running) return;
+    $("startBtn").textContent = (hasResume && $("optSkip").checked)
+      ? "▶  RESUME EXTRACTION"
+      : "▶  START EXTRACTION";
+  }
+
+  async function checkResume() {
+    const out = $("outInput").value.trim();
+    if (!out) return;
+    const info = await apiCall("check_resume", out);
+    if (info && info.exists) {
+      hasResume = true;
+      $("resumeChip").textContent = `.akg_resume · ${info.type} @ ${fmtBytes(info.next_offset)}`;
+      $("resumeChip").classList.remove("hidden");
+    } else {
+      hasResume = false;
+      $("resumeChip").classList.add("hidden");
+    }
+    syncStartLabel();
+  }
+
+  async function pasteUrl() {
+    const res = await apiCall("read_clipboard");
+    if (res && res.text) {
+      $("urlInput").value = res.text;
+      addLog("info", "[ui] Pasted URL from clipboard.");
+      return;
+    }
+    try {
+      const t = (await navigator.clipboard.readText()).trim();
+      if (t) $("urlInput").value = t;
+    } catch {}
+  }
+
+  async function browseFolder() {
+    const res = await apiCall("browse_folder", $("outInput").value.trim());
+    if (res && res.path) {
+      $("outInput").value = res.path;
+      checkResume();
+    }
+  }
+  function openFolder() {
+    apiCall("open_folder", $("outInput").value.trim());
+  }
+
+  function closeInfoModal() { $("infoModal").classList.remove("open"); }
+  function showInfoTable(evt) {
+    const tb = $("infoTableBody");
+    tb.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    for (const e of (evt.entries || [])) {
+      const tr = document.createElement("tr");
+      const td1 = document.createElement("td"); td1.textContent = e.name;
+      const td2 = document.createElement("td"); td2.textContent = e.method;
+      const td3 = document.createElement("td"); td3.className = "num"; td3.textContent = fmtBytes(e.size);
+      tr.append(td1, td2, td3);
+      frag.appendChild(tr);
+    }
+    tb.appendChild(frag);
+    const trunc = evt.truncated ? " (first 2,000)" : "";
+    $("infoModalTitle").textContent = `${evt.total_files.toLocaleString()} files${trunc} · ${fmtBytes(evt.total_comp)} → ${fmtBytes(evt.total_unc)}`;
+    $("infoModal").classList.add("open");
+  }
+
+  function resetDashboard() {
+    peakBps = 0;
+    samples = [];
+    lastSparkMs = 0;
+    $("sparkLine").setAttribute("points", "");
+    $("sparkArea").setAttribute("d", "");
+    $("sparkMeta").textContent = "AVG —  ·  PEAK —";
+    $("valSpeed").textContent = "—";
+    $("subPeak").textContent = "peak —";
+    $("valEta").textContent = "—";
+    $("subElapsed").textContent = "elapsed 00:00";
+    $("valRatio").textContent = "—";
+    $("subEst").textContent = "est —";
+    $("valDisk").textContent = "—";
+    $("subFiles").textContent = "0 files";
+    $("barMain").style.transform = "scaleX(0)";
+    $("pctMain").textContent = "0.0%";
+    $("detailMain").textContent = "Starting...";
+    $("barSub").style.transform = "scaleX(0)";
+    $("pctSub").textContent = "0 files";
+    $("detailSub").textContent = "Probing remote archive...";
+    $("fmtChip").classList.add("hidden");
+  }
+
+  async function startExtraction() {
+    if (running) return;
+    const url = $("urlInput").value.trim();
+    const out = $("outInput").value.trim();
+    if (!url) {
+      addLog("err", "[!] URL field is empty.");
+      return;
+    }
+    const selW = parseInt($("optWorkers").value, 10) || autoW;
+    clearLogs();
+    resetDashboard();
+    running = true;
+    runStartMs = performance.now();
+    $("startBtn").disabled = true;
+    $("stopBtn").disabled = false;
+    setMode("running", "STARTING...");
+    $("statusLeft").textContent = "Connecting...";
+
+    clearInterval(elapsedTimer);
+    elapsedTimer = setInterval(() => {
+      if (running) $("subElapsed").textContent = "elapsed " + fmtTime((performance.now() - runStartMs) / 1000);
+    }, 500);
+
+    const res = await apiCall("start", url, out, {
+      workers: selW,
+      skip_existing: $("optSkip").checked,
+      info_only: $("optInfo").checked,
+      force_zip: $("optZip").checked,
+      force_stream: $("optStream").checked,
+    });
+    if (res && res.ok === false) {
+      running = false;
+      clearInterval(elapsedTimer);
+      $("startBtn").disabled = false;
+      $("stopBtn").disabled = true;
+      setMode("error", "ERROR");
+      addLog("err", "[!] " + (res.error || "Failed to start"));
+    }
+  }
+
+  async function stopExtraction() {
+    $("stopBtn").disabled = true;
+    setMode("paused", "STOPPING...");
+    await apiCall("stop");
+  }
+
+  window.akgEvent = function (evt) {
+    if (!evt || !evt.type) return;
+    switch (evt.type) {
+      case "url_resolved":
+        $("urlInput").value = evt.url || "";
+        break;
+      case "starting":
+        $("statusMid").textContent = `Workers: ${evt.workers} · Initializing`;
+        break;
+      case "probe": {
+        const fmt = String(evt.fmt || "archive").toUpperCase();
+        const sz = evt.size > 0 ? fmtBytes(evt.size) : "unknown size";
+        const rng = evt.range ? "HTTP 206" : "single stream";
+        $("fmtChip").textContent = `${fmt} · ${sz} · ${rng}`;
+        $("fmtChip").classList.remove("hidden");
+        setMode("running", `${fmt} · ${evt.workers}x`);
+        $("statusMid").textContent = `Workers: ${evt.workers} active · ${rng}`;
+        break;
+      }
+      case "index":
+        $("detailSub").textContent = `Indexed ${evt.files.toLocaleString()} files (${fmtBytes(evt.uncompressed)} uncompressed)`;
+        $("pctSub").textContent = `0 / ${evt.files.toLocaleString()}`;
+        break;
+      case "resume":
+        $("resumeChip").textContent = `Resumed ${String(evt.fmt || "").toUpperCase()} @ ${fmtBytes(evt.offset)}`;
+        $("resumeChip").classList.remove("hidden");
+        break;
+      case "progress": {
+        const pct = Math.max(0, Math.min(100, Number(evt.pct) || 0));
+        $("barMain").style.transform = `scaleX(${(pct / 100).toFixed(4)})`;
+        $("pctMain").textContent = pct.toFixed(1) + "%";
+        const totTxt = evt.total > 0 ? fmtBytes(evt.total) : "?";
+        const estTxt = evt.est_total > 0 ? `  •  Est. Final: ${fmtBytes(evt.est_total)}` : "";
+        $("detailMain").textContent = `${fmtBytes(evt.done)} / ${totTxt}${estTxt}`;
+
+        const bps = Number(evt.speed_bps) || 0;
+        if (bps > peakBps) peakBps = bps;
+        $("valSpeed").textContent = fmtSpeed(bps);
+        $("subPeak").textContent = "peak " + fmtSpeed(peakBps);
+        $("valEta").textContent = fmtTime(evt.eta_s);
+        $("valRatio").textContent = (evt.ratio > 0 ? Number(evt.ratio).toFixed(2) + "x" : "—");
+        $("subEst").textContent = evt.est_total > 0 ? ("est " + fmtBytes(evt.est_total)) : "est —";
+        $("valDisk").textContent = fmtBytes(evt.out);
+        $("subFiles").textContent = (evt.files_done || 0).toLocaleString() + " files";
+
+        if (evt.files_total) {
+          const fp = Math.min(1, (evt.files_done || 0) / evt.files_total);
+          $("barSub").style.transform = `scaleX(${fp.toFixed(4)})`;
+          $("pctSub").textContent = `${(evt.files_done || 0).toLocaleString()} / ${evt.files_total.toLocaleString()}`;
+        } else {
+          $("barSub").style.transform = `scaleX(${(pct / 100).toFixed(4)})`;
+          $("pctSub").textContent = `${(evt.files_done || 0).toLocaleString()} files`;
+        }
+        if (evt.safe_offset > 0) {
+          $("detailSub").textContent = `Safe resume offset: ${fmtBytes(evt.safe_offset)}`;
+        }
+
+        const nowMs = performance.now();
+        if (bps > 0 && nowMs - lastSparkMs >= 160) {
+          samples.push(bps / (1024 * 1024));
+          if (samples.length > 60) samples.shift();
+          drawSparkline();
+          lastSparkMs = nowMs;
+        }
+        break;
+      }
+      case "checkpoint":
+        $("statusLeft").textContent = `Checkpoint saved: file #${evt.files} @ ${fmtBytes(evt.offset)}`;
+        break;
+      case "log":
+        addLog(evt.level, evt.msg);
+        break;
+      case "info_table":
+        showInfoTable(evt);
+        break;
+      case "done": {
+        running = false;
+        clearInterval(elapsedTimer);
+        $("startBtn").disabled = false;
+        $("stopBtn").disabled = true;
+        const st = evt.status || "error";
+        if (st === "ok") {
+          setMode("done", "FINISHED ✓");
+          $("statusLeft").textContent = `Complete in ${fmtTime(evt.elapsed_s)}`;
+          addLog("ok", `[OK] Finished ${evt.files_done || 0} files · ${fmtBytes(evt.extracted)} @ ${fmtSpeed(evt.speed_bps)}`);
+        } else if (st === "paused") {
+          setMode("paused", "PAUSED");
+          $("statusLeft").textContent = "Paused · .akg_resume saved";
+        } else {
+          setMode("error", `EXIT ${evt.code}`);
+          $("statusLeft").textContent = "Finished with errors";
+        }
+        checkResume();
+        break;
+      }
+    }
+  };
+
+  async function initApp() {
+    const info = await apiCall("get_init_info");
+    if (info) {
+      autoW = info.auto_workers || 8;
+      const autoOpt = $("optWorkers").querySelector('option[value="0"]');
+      if (autoOpt) autoOpt.textContent = `Auto (${autoW})`;
+      if (info.default_out && !$("outInput").value) $("outInput").value = info.default_out;
+      $("statusMid").textContent = `Workers: Auto (${autoW})`;
+      $("statusRight").textContent = info.has_backend ? `backend/${info.exe_name}` : "backend missing";
+      $("statusLeft").textContent = "Ready";
+      addLog("info", `[*] AkgXtract v3 ready (${info.exe_name}, auto ${autoW} workers).`);
+      checkResume();
+    } else {
+      $("statusLeft").textContent = "Ready (browser preview)";
+    }
+  }
+
+  if (hasApi()) initApp();
+  else window.addEventListener("pywebviewready", initApp);
+</script>
+</body>
+</html>
