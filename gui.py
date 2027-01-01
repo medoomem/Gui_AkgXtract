@@ -294,7 +294,7 @@ class BridgeAPI:
             "auto_workers": auto_workers(),
             "exe_name": os.path.basename(self._exe),
             "has_backend": os.path.exists(self._exe),
-            "default_out": str(Path.cwd() / "extracted"),
+            "default_out": str(Path.home() / "Downloads" / "AkgXtract"),
             "is_windows": sys.platform == "win32",
         }
 
@@ -318,7 +318,7 @@ class BridgeAPI:
 
     def start(self, url: str, out_dir: str, opts: dict) -> dict:
         url = (url or "").strip()
-        out_dir = (out_dir or "").strip() or str(Path.cwd() / "extracted")
+        out_dir = (out_dir or "").strip() or str(Path.home() / "Downloads" / "AkgXtract")
         if not url:
             return {"ok": False, "error": "URL field is empty."}
         with self._lock:
@@ -520,7 +520,7 @@ class BridgeAPI:
             self._window.destroy()
 
     def start_resize(self, ht_code: int) -> None:
-        """Dispatch ReleaseCapture + WM_NCLBUTTONDOWN onto the WinForms UI thread."""
+        """Dispatch double-click maximize + ReleaseCapture + WM_NCLBUTTONDOWN onto the WinForms UI thread."""
         if sys.platform != "win32" or not self._window:
             return
         native = getattr(self._window, "native", None)
@@ -530,18 +530,32 @@ class BridgeAPI:
         ht = int(ht_code)
 
         def _do_nc():
+            import time
             try:
                 class POINT(ctypes.Structure):
                     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
-                u = ctypes.windll.user32
-                u.GetAsyncKeyState.argtypes = [ctypes.c_int]
-                u.GetAsyncKeyState.restype = ctypes.c_short
-                if not (u.GetAsyncKeyState(0x01) & 0x8000):
-                    return
+                class RECT(ctypes.Structure):
+                    _fields_ = [
+                        ("left", ctypes.c_long), ("top", ctypes.c_long),
+                        ("right", ctypes.c_long), ("bottom", ctypes.c_long),
+                    ]
 
+                u = ctypes.windll.user32
                 u.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
                 u.GetCursorPos.restype = ctypes.c_int
+                u.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(RECT)]
+                u.GetWindowRect.restype = ctypes.c_int
+                u.GetDoubleClickTime.argtypes = []
+                u.GetDoubleClickTime.restype = ctypes.c_uint
+                u.GetSystemMetrics.argtypes = [ctypes.c_int]
+                u.GetSystemMetrics.restype = ctypes.c_int
+                u.IsZoomed.argtypes = [ctypes.c_void_p]
+                u.IsZoomed.restype = ctypes.c_int
+                u.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                u.ShowWindow.restype = ctypes.c_int
+                u.GetAsyncKeyState.argtypes = [ctypes.c_int]
+                u.GetAsyncKeyState.restype = ctypes.c_short
                 u.ReleaseCapture.argtypes = []
                 u.ReleaseCapture.restype = ctypes.c_int
                 u.PostMessageW.argtypes = [
@@ -549,11 +563,38 @@ class BridgeAPI:
                 ]
                 u.PostMessageW.restype = ctypes.c_int
 
-                pt = POINT()
-                u.GetCursorPos(ctypes.byref(pt))
-                lparam = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
-
                 h = ctypes.c_void_p(hwnd)
+                pt = POINT()
+                rc = RECT()
+                u.GetCursorPos(ctypes.byref(pt))
+                u.GetWindowRect(h, ctypes.byref(rc))
+
+                # Detect double-click before checking mouse-held state (handles fast clicks & modal move loop)
+                if ht == 2:
+                    now = time.monotonic()
+                    dbl_s = max(0.25, u.GetDoubleClickTime() / 1000.0)
+                    cx = max(4, u.GetSystemMetrics(36))  # SM_CXDOUBLECLK
+                    cy = max(4, u.GetSystemMetrics(37))  # SM_CYDOUBLECLK
+                    prev = getattr(self, "_last_cap", None)
+                    win_pos = (rc.left, rc.top)
+
+                    if (
+                        prev is not None
+                        and (now - prev[0]) <= dbl_s
+                        and abs(pt.x - prev[1]) <= cx
+                        and abs(pt.y - prev[2]) <= cy
+                        and prev[3] == win_pos
+                    ):
+                        self._last_cap = None
+                        u.ShowWindow(h, 9 if u.IsZoomed(h) else 3)  # SW_RESTORE : SW_MAXIMIZE
+                        return
+
+                    self._last_cap = (now, pt.x, pt.y, win_pos)
+
+                if not (u.GetAsyncKeyState(0x01) & 0x8000):
+                    return
+
+                lparam = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
                 u.ReleaseCapture()
                 u.PostMessageW(h, 0x00A1, ht, lparam)  # WM_NCLBUTTONDOWN
             except Exception as e:
@@ -564,6 +605,9 @@ class BridgeAPI:
             native.BeginInvoke(Action(_do_nc))
         except Exception as e:
             print(f"[BeginInvoke] {e}", flush=True)
+
+
+
 
 
     def cleanup(self) -> None:

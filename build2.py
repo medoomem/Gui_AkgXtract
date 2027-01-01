@@ -545,6 +545,8 @@ def probe_remote(url: str) -> dict:
         "supports_range": False,
         "sfx_base": 0,
     }
+    ct_hdr = ""
+    cd_hdr = ""
     sess = get_thread_session()
     try:
         r = sess.get(
@@ -574,6 +576,13 @@ def probe_remote(url: str) -> dict:
                         break
         finally:
             r.close()
+
+        ct_hdr = (r.headers.get("Content-Type", "") or "").lower()
+        cd_hdr = (r.headers.get("Content-Disposition", "") or "").lower()
+
+        if chunk[:6] == b"7z\xbc\xaf\x27\x1c":
+            info["type"] = "7z"
+            return info
 
         if chunk[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
             info["type"] = "zip"
@@ -613,7 +622,9 @@ def probe_remote(url: str) -> dict:
         info["type"] = "zip"
     elif url_l.endswith(".rar"):
         info["type"] = "rar"
-    elif ".tar" in url_l or url_l.endswith((".tgz", ".tbz2", ".txz", ".gz", ".bz2", ".xz", ".zst", ".7z")):
+    elif url_l.endswith(".7z") or "7z" in ct_hdr or ".7z" in cd_hdr:
+        info["type"] = "7z"
+    elif ".tar" in url_l or url_l.endswith((".tgz", ".tbz2", ".txz", ".gz", ".bz2", ".xz", ".zst")):
         info["type"] = "tar"
     return info
 
@@ -1346,6 +1357,7 @@ def extract_zip_index_stream(probe: dict, output_dir: Path, skip_existing: bool,
     emit_json({
         "type": "done",
         "status": status_str,
+        "resumable": bool(stopped and next_resume_offset > 0),
         "code": 0 if (ok or stopped) else 1,
         "files_done": files_done,
         "files_total": len(files_to_get),
@@ -1435,11 +1447,15 @@ def extract_bsdtar_stream(probe: dict, output_dir: Path, bsdtar: str,
 
     pbar = None
 
+    bsdtar_fatal = [False]
+
     def _bsdtar_err():
         for raw in bsdtar_proc.stderr:
             txt = raw.decode("utf-8", errors="replace").strip()
             if txt:
                 log_msg(f"[bsdtar] {txt}", "warn", quiet, pbar)
+                if "error seeking in stdin" in txt.lower() or "unrecognized archive format" in txt.lower():
+                    bsdtar_fatal[0] = True
 
     err_t = threading.Thread(target=_bsdtar_err, daemon=True)
     err_t.start()
@@ -1510,7 +1526,10 @@ def extract_bsdtar_stream(probe: dict, output_dir: Path, bsdtar: str,
             if _STOP_EVENT.is_set():
                 stopped = True
                 break
-            if bsdtar_proc.poll() is not None:
+            if bsdtar_fatal[0] or bsdtar_proc.poll() is not None:
+                if bsdtar_fatal[0]:
+                    stream_err = RuntimeError("bsdtar cannot stream this format from stdin (requires seeking).")
+                    bsdtar_proc.terminate()
                 break
             chunk = reader.read_some(512 * 1024)
             if not chunk:
@@ -1582,7 +1601,7 @@ def extract_bsdtar_stream(probe: dict, output_dir: Path, bsdtar: str,
     elif tracker is not None:
         _flush_rar_resume(True)
 
-    est_out = (out_bytes_prev + tracker.uncompressed_seen) if tracker is not None else final_pos
+    est_out = (out_bytes_prev + tracker.uncompressed_seen) if tracker is not None else 0
     files_done = (files_prev + tracker.files_seen) if tracker is not None else 0
     ratio = round(est_out / max(1, final_pos), 4) if final_pos else 0.0
     status_str = "ok" if ok else ("paused" if stopped else "error")
@@ -1601,9 +1620,11 @@ def extract_bsdtar_stream(probe: dict, output_dir: Path, bsdtar: str,
         "files_total": None,
         "safe_offset": tracker.last_safe_hpos if (tracker and tracker.last_safe_hpos) else start_offset,
     })
+    has_ckpt = bool(stopped and tracker is not None and tracker.last_safe_hpos)
     emit_json({
         "type": "done",
         "status": status_str,
+        "resumable": has_ckpt,
         "code": 0 if (ok or stopped) else (bsdtar_proc.returncode or 1),
         "files_done": files_done,
         "files_total": None,
@@ -1627,6 +1648,572 @@ def extract_bsdtar_stream(probe: dict, output_dir: Path, bsdtar: str,
     ])
     if not ok and not stopped:
         sys.exit(1)
+
+
+# ─── 7Z On-the-Fly Streaming Engine (py7zr + HTTP Range, Zero Temp File) ─────
+
+SEVENZ_SIG = b"7z\xbc\xaf\x27\x1c"
+
+try:
+    import py7zr
+    from py7zr.io import Py7zIO as _Py7zIO, WriterFactory as _WriterFactory
+    HAS_PY7ZR = True
+except ImportError:
+    py7zr = None
+    _Py7zIO = object
+    _WriterFactory = object
+    HAS_PY7ZR = False
+
+
+import io as _io
+
+
+class RemoteRangeFile(_io.RawIOBase):
+    """
+    Seekable binary file-like wrapper over HTTP 206 Range requests.
+    - Metadata phase (header at EOF / --info): small 256 KB LRU-cached Range fetches.
+    - Extract phase (enable_parallel): delegates straight to ParallelRangeStream (12x + live 64 KB EMA).
+    """
+    def __init__(self, url: str, total_size: int, quiet: bool = False):
+        self.url = url
+        self.total_size = total_size
+        self.quiet = quiet
+        self._pos = 0
+        self._block_sz = 256 * 1024
+        self._cache = {}
+        self._cache_order = []
+        self._max_cache = 16
+        self._stream = None
+        self._parallel = False
+
+    def enable_parallel(self, workers: int, meter: LiveByteMeter, max_retries: int):
+        if self._stream is not None:
+            self._stream.close()
+        self._parallel = True
+        self._stream = ParallelRangeStream(
+            self.url, self.total_size, start_offset=self._pos,
+            workers=workers, supports_range=True,
+            chunk_size=1024 * 1024, max_retries=max_retries,
+            meter=meter, stop_event=_STOP_EVENT, quiet=self.quiet,
+        )
+
+    def readable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return False
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def flush(self) -> None:
+        pass
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        if whence == 0:
+            target = offset
+        elif whence == 1:
+            target = self._pos + offset
+        elif whence == 2:
+            target = self.total_size + offset
+        else:
+            raise ValueError(f"Unsupported whence: {whence}")
+        self._pos = max(0, min(self.total_size, target))
+        return self._pos
+
+    def _fetch_meta_block(self, block_idx: int) -> bytes:
+        hit = self._cache.get(block_idx)
+        if hit is not None:
+            return hit
+        start = block_idx * self._block_sz
+        if start >= self.total_size:
+            return b""
+        end = min(self.total_size, start + self._block_sz) - 1
+        sess = get_thread_session()
+        last_err = None
+        for attempt in range(5):
+            if _STOP_EVENT.is_set():
+                raise InterruptedError("Stopped by user")
+            resp = None
+            try:
+                resp = sess.get(
+                    self.url,
+                    headers={"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"},
+                    stream=True,
+                    timeout=(15, 30),
+                )
+                if resp.status_code != 206:
+                    raise IOError(f"HTTP {resp.status_code} reading 7z metadata (expected 206)")
+                data = b"".join(resp.iter_content(64 * 1024))
+                self._cache[block_idx] = data
+                self._cache_order.append(block_idx)
+                if len(self._cache_order) > self._max_cache:
+                    old = self._cache_order.pop(0)
+                    self._cache.pop(old, None)
+                return data
+            except Exception as e:
+                last_err = e
+                time.sleep(min(4.0, 0.5 * (attempt + 1)))
+            finally:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+        raise ConnectionError(f"Failed 7z metadata read at {start}: {last_err}")
+
+    def read(self, size: int = -1) -> bytes:
+        if _STOP_EVENT.is_set():
+            raise InterruptedError("Stopped by user")
+        if self._pos >= self.total_size:
+            return b""
+        if size is None or size < 0:
+            n = self.total_size - self._pos
+        else:
+            n = min(size, self.total_size - self._pos)
+        if n <= 0:
+            return b""
+
+        if self._parallel and self._stream is not None:
+            if self._pos != self._stream.logical_pos:
+                self._stream.seek_to(self._pos)
+            data = self._stream.read_exact(n)
+            self._pos += len(data)
+            return data
+
+        out = bytearray()
+        rem = n
+        while rem > 0 and self._pos < self.total_size:
+            bidx = self._pos // self._block_sz
+            boff = self._pos % self._block_sz
+            blk = self._fetch_meta_block(bidx)
+            if not blk or boff >= len(blk):
+                break
+            take = min(rem, len(blk) - boff)
+            out.extend(blk[boff:boff + take])
+            self._pos += take
+            rem -= take
+        return bytes(out)
+
+    def readinto(self, b) -> int:
+        data = self.read(len(b))
+        n = len(data)
+        b[:n] = data
+        return n
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        super().close()
+        if self._stream is not None:
+            self._stream.close()
+            self._stream = None
+        self._cache.clear()
+        self._cache_order.clear()
+
+
+class _Null7zWriter(_Py7zIO):
+    def __init__(self):
+        self._size = 0
+
+    def write(self, s):
+        if _STOP_EVENT.is_set():
+            raise InterruptedError("Stopped by user")
+        n = len(s)
+        self._size += n
+        return n
+
+    def read(self, size=None):
+        return b""
+
+    def seek(self, offset, whence=0):
+        return 0
+
+    def flush(self):
+        pass
+
+    def size(self):
+        return self._size
+
+    def close(self):
+        pass
+
+
+class _Disk7zWriter(_Py7zIO):
+    def __init__(self, dest: Path, on_bytes, on_done):
+        self._dest = dest
+        self._on_bytes = on_bytes
+        self._on_done = on_done
+        self._written = 0
+        self._closed = False
+        parent = dest.parent
+        if parent.exists() and parent.is_file():
+            if parent.stat().st_size == 0:
+                parent.unlink()
+            else:
+                raise RuntimeError(f"Parent path exists as a file: {parent}")
+        parent.mkdir(parents=True, exist_ok=True)
+        self._fp = open(dest, "wb", buffering=1024 * 1024)
+
+    def write(self, s):
+        if _STOP_EVENT.is_set():
+            raise InterruptedError("Stopped by user")
+        if s:
+            self._fp.write(s)
+            n = len(s)
+            self._written += n
+            self._on_bytes(n)
+            return n
+        return 0
+
+    def read(self, size=None):
+        return b""
+
+    def seek(self, offset, whence=0):
+        return self._written
+
+    def flush(self):
+        try:
+            self._fp.flush()
+        except Exception:
+            pass
+
+    def size(self):
+        return self._written
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._fp.close()
+        except Exception:
+            pass
+        if _STOP_EVENT.is_set():
+            try:
+                self._dest.unlink(missing_ok=True)
+            except Exception:
+                pass
+        else:
+            self._on_done(self._written)
+
+
+class _Streaming7zFactory(_WriterFactory):
+    def __init__(self, output_dir: Path, on_bytes, on_file_done, quiet: bool, known_dirs=None):
+        self.output_dir = output_dir
+        self.on_bytes = on_bytes
+        self.on_file_done = on_file_done
+        self.quiet = quiet
+        self.known_dirs = known_dirs or set()
+        self.unsafe_count = 0
+
+    def create(self, filename: str):
+        rel = filename
+        if os.path.isabs(filename):
+            try:
+                base_str = _strip_win_prefix(str(self.output_dir.resolve()))
+                cand_str = _strip_win_prefix(str(Path(filename).resolve()))
+                base_cmp = os.path.normcase(base_str)
+                cand_cmp = os.path.normcase(cand_str)
+                if not (cand_cmp == base_cmp or cand_cmp.startswith(base_cmp + os.sep)):
+                    raise ValueError("outside output dir")
+                rel = os.path.relpath(cand_str, base_str)
+            except Exception:
+                self.unsafe_count += 1
+                log_msg(f"[SKIP] Unsafe path blocked (zip-slip): {filename}", "warn", self.quiet)
+                return _Null7zWriter()
+
+        rel_norm = rel.replace("\\", "/").strip("/")
+        if rel_norm in ("", ".") or rel_norm.lower() in self.known_dirs:
+            return _Null7zWriter()
+
+        dest = safe_dest_path(self.output_dir, rel)
+        if dest is None:
+            self.unsafe_count += 1
+            log_msg(f"[SKIP] Unsafe path blocked (zip-slip): {filename}", "warn", self.quiet)
+            return _Null7zWriter()
+
+        if dest.exists() and dest.is_dir():
+            return _Null7zWriter()
+
+        return _Disk7zWriter(dest, self.on_bytes, self.on_file_done)
+
+
+def extract_7z_stream(probe: dict, output_dir: Path, skip_existing: bool,
+                      workers: int, max_retries: int, quiet: bool, info_only: bool = False) -> None:
+    if not HAS_PY7ZR:
+        msg = "py7zr is required to stream .7z on the fly. Run: pip install py7zr"
+        log_msg(f"[ERROR] {msg}", "err", quiet)
+        emit_json({"type": "done", "status": "error", "code": 1, "resumable": False,
+                   "files_done": 0, "files_total": 0, "downloaded": 0, "extracted": 0,
+                   "ratio": 0.0, "elapsed_s": 0.0, "speed_bps": 0, "output_dir": str(output_dir)})
+        sys.exit(1)
+
+    url = probe["url"]
+    compressed_total = probe["size"]
+    supports_range = probe["supports_range"]
+    if not supports_range or compressed_total <= 0:
+        msg = ".7z on-the-fly streaming requires HTTP 206 Range + Content-Length."
+        log_msg(f"[ERROR] {msg}", "err", quiet)
+        emit_json({"type": "done", "status": "error", "code": 1, "resumable": False,
+                   "files_done": 0, "files_total": 0, "downloaded": 0, "extracted": 0,
+                   "ratio": 0.0, "elapsed_s": 0.0, "speed_bps": 0, "output_dir": str(output_dir)})
+        sys.exit(1)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    resume_file = output_dir / ".akg_resume"
+    eff_w = workers if compressed_total > 1024 * 1024 else 1
+
+    if not _JSON_MODE and not quiet:
+        print(f"\n  Mode    : 7Z (Zero-Temp-File Parallel {eff_w}x Range Stream)")
+    log_msg("[*] Reading .7z end-of-file index via HTTP Range...", "info", quiet)
+
+    rf = RemoteRangeFile(url, compressed_total, quiet=quiet)
+    try:
+        archive = py7zr.SevenZipFile(rf, mode="r")
+    except Exception as e:
+        rf.close()
+        msg = f"Failed to open remote .7z index: {e}"
+        log_msg(f"[ERROR] {msg}", "err", quiet)
+        emit_json({"type": "done", "status": "error", "code": 1, "resumable": False,
+                   "files_done": 0, "files_total": 0, "downloaded": 0, "extracted": 0,
+                   "ratio": 0.0, "elapsed_s": 0.0, "speed_bps": 0, "output_dir": str(output_dir)})
+        sys.exit(1)
+
+    try:
+        if getattr(archive, "needs_password", lambda: False)():
+            msg = "Password-protected .7z archives are not supported yet."
+            log_msg(f"[ERROR] {msg}", "err", quiet)
+            emit_json({"type": "done", "status": "error", "code": 1, "resumable": False,
+                       "files_done": 0, "files_total": 0, "downloaded": 0, "extracted": 0,
+                       "ratio": 0.0, "elapsed_s": 0.0, "speed_bps": 0, "output_dir": str(output_dir)})
+            sys.exit(1)
+
+        all_info = archive.list()
+        dir_entries = [fi for fi in all_info if fi.is_directory]
+        raw_files = [fi for fi in all_info if not fi.is_directory]
+
+        # Collect explicit dirs + every parent path (catches folders where py7zr leaves is_directory=False)
+        known_dirs = {}
+        for d_info in dir_entries:
+            dn = d_info.filename.replace("\\", "/").strip("/")
+            if dn:
+                known_dirs.setdefault(dn.lower(), dn)
+        for f_info in raw_files:
+            parts = f_info.filename.replace("\\", "/").strip("/").split("/")[:-1]
+            acc = ""
+            for pt in parts:
+                acc = f"{acc}/{pt}" if acc else pt
+                known_dirs.setdefault(acc.lower(), acc)
+
+        file_entries = [
+            fi for fi in raw_files
+            if fi.filename.replace("\\", "/").strip("/").lower() not in known_dirs
+        ]
+        total_unc = sum(fi.uncompressed for fi in file_entries)
+
+        if info_only:
+            if _JSON_MODE:
+                emit_json({
+                    "type": "info_table",
+                    "entries": [
+                        {"name": fi.filename, "method": "7Z", "size": fi.uncompressed}
+                        for fi in file_entries[:2000]
+                    ],
+                    "truncated": len(file_entries) > 2000,
+                    "total_files": len(file_entries),
+                    "total_comp": compressed_total,
+                    "total_unc": total_unc,
+                    "methods": {"7Z": len(file_entries)},
+                })
+                emit_json({"type": "done", "status": "ok", "code": 0, "resumable": False,
+                           "files_done": len(file_entries), "files_total": len(file_entries),
+                           "downloaded": 0, "extracted": 0, "ratio": 0.0, "elapsed_s": 0.0,
+                           "speed_bps": 0, "output_dir": str(output_dir)})
+            else:
+                print(f"\n  {'FILE':<60} {'SIZE':>12}")
+                print(f"  {'─' * 60} {'─' * 12}")
+                for fi in file_entries:
+                    print(f"  {fi.filename[:60]:<60} {fmt_size(fi.uncompressed):>12}")
+                box("  7Z Archive Info", [
+                    ("Files", f"{len(file_entries):,}"),
+                    ("Compressed", fmt_size(compressed_total)),
+                    ("Extracted", fmt_size(total_unc)),
+                ])
+            return
+
+        emit_json({"type": "index", "files": len(file_entries), "uncompressed": total_unc})
+        log_msg(f"[*] Indexed {len(file_entries):,} files ({fmt_size(total_unc)} uncompressed) · zero temp file", "ok", quiet)
+
+        # Create directory tree first (cleaning any stray 0-byte file collisions)
+        for d_rel in sorted(known_dirs.values(), key=len):
+            d_dest = safe_dest_path(output_dir, d_rel)
+            if d_dest is None:
+                continue
+            if d_dest.exists() and d_dest.is_file() and d_dest.stat().st_size == 0:
+                d_dest.unlink()
+            d_dest.mkdir(parents=True, exist_ok=True)
+
+        # Skip already-complete files on resume
+        targets = None
+        skipped_files = 0
+        skipped_bytes = 0
+        if skip_existing:
+            remaining = []
+            for fi in file_entries:
+                dest = safe_dest_path(output_dir, fi.filename)
+                if dest is not None and dest.exists() and dest.is_file():
+                    try:
+                        if dest.stat().st_size == fi.uncompressed:
+                            skipped_files += 1
+                            skipped_bytes += fi.uncompressed
+                            continue
+                    except OSError:
+                        pass
+                remaining.append(fi.filename)
+            if skipped_files > 0:
+                targets = remaining
+                log_msg(f"[*] Skipping {skipped_files:,} existing files ({fmt_size(skipped_bytes)})...", "ckpt", quiet)
+                emit_json({"type": "resume", "offset": 0, "files": skipped_files, "fmt": "7z"})
+
+        if targets is not None and len(targets) == 0:
+            log_msg("[*] All files already extracted!", "ok", quiet)
+            emit_json({"type": "done", "status": "ok", "code": 0, "resumable": False,
+                       "files_done": skipped_files, "files_total": len(file_entries),
+                       "downloaded": 0, "extracted": skipped_bytes, "ratio": 0.0,
+                       "elapsed_s": 0.0, "speed_bps": 0, "output_dir": str(output_dir)})
+            return
+
+        archive_id = make_archive_id(url, compressed_total, f"7z:{len(file_entries)}")
+        t0 = time.monotonic()
+        meter = LiveByteMeter(start_offset=0, total_size=compressed_total)
+        rf.enable_parallel(eff_w, meter, max_retries)
+
+        shared = {"out": skipped_bytes, "files_done": skipped_files,
+                  "files_total": len(file_entries), "safe_offset": 0}
+        pbar = None
+        if not _JSON_MODE:
+            pbar = tqdm(
+                total=compressed_total, unit="B", unit_scale=True, unit_divisor=1024,
+                colour="cyan", desc="  Extracting", leave=True, disable=quiet,
+                mininterval=0.1, smoothing=0.15,
+                bar_format="{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]",
+            )
+        em_stop, em_thread = start_telemetry_thread(meter, lambda: shared, quiet, pbar)
+
+        last_save = [0.0]
+        _stat_lock = threading.Lock()
+
+        def _on_bytes(n: int):
+            with _stat_lock:
+                shared["out"] += n
+
+        def _on_file_done(_written: int):
+            with _stat_lock:
+                shared["files_done"] += 1
+            now = time.monotonic()
+            if now - last_save[0] >= 1.5:
+                save_resume(resume_file, {
+                    "version": 3, "type": "7z", "archive_id": archive_id,
+                    "total_size": compressed_total, "next_offset": 0,
+                    "files_done": shared["files_done"], "extracted_bytes": shared["out"],
+                })
+                emit_json({"type": "checkpoint", "files": shared["files_done"], "offset": 0})
+                last_save[0] = now
+
+        factory = _Streaming7zFactory(output_dir, _on_bytes, _on_file_done, quiet, known_dirs=known_dirs)
+        stopped = False
+        has_err = False
+        try:
+            if targets is not None:
+                archive.extract(path=output_dir, targets=targets, factory=factory)
+            else:
+                archive.extractall(path=output_dir, factory=factory)
+        except InterruptedError:
+            stopped = True
+        except Exception as e:
+            if _STOP_EVENT.is_set():
+                stopped = True
+            else:
+                has_err = True
+                log_msg(f"[ERROR] 7z stream error: {e}", "err", quiet, pbar)
+        finally:
+            em_stop.set()
+            em_thread.join(timeout=1.0)
+            if pbar is not None:
+                pbar.close()
+
+        done_snap, downloaded, _ = meter.snapshot()
+        elapsed = max(0.001, time.monotonic() - t0)
+        speed = int(downloaded / elapsed)
+        ok = (not stopped) and (not has_err)
+        ratio = round(shared["out"] / max(1, done_snap), 4) if done_snap > 0 else 0.0
+        resumable = False
+
+        if ok:
+            if resume_file.exists():
+                try:
+                    resume_file.unlink()
+                except Exception:
+                    pass
+        elif stopped:
+            save_resume(resume_file, {
+                "version": 3, "type": "7z", "archive_id": archive_id,
+                "total_size": compressed_total, "next_offset": 0,
+                "files_done": shared["files_done"], "extracted_bytes": shared["out"],
+            })
+            resumable = True
+
+        status_str = "ok" if ok else ("paused" if stopped else "error")
+        emit_json({
+            "type": "progress",
+            "pct": 100.0 if ok else round(min(100.0, (done_snap / compressed_total) * 100.0), 2),
+            "done": compressed_total if ok else done_snap,
+            "total": compressed_total,
+            "speed_bps": speed,
+            "eta_s": 0 if ok else None,
+            "out": shared["out"],
+            "ratio": ratio,
+            "est_total": shared["out"] if ok else int(compressed_total * ratio),
+            "files_done": shared["files_done"],
+            "files_total": len(file_entries),
+            "safe_offset": 0,
+        })
+        emit_json({
+            "type": "done",
+            "status": status_str,
+            "resumable": resumable,
+            "code": 0 if (ok or stopped) else 1,
+            "files_done": shared["files_done"],
+            "files_total": len(file_entries),
+            "downloaded": downloaded,
+            "extracted": shared["out"],
+            "ratio": ratio,
+            "elapsed_s": round(elapsed, 2),
+            "speed_bps": speed,
+            "output_dir": str(output_dir),
+        })
+        box("  Extraction Complete" if ok else ("  Paused (File-Level Resume)" if stopped else "  Finished with errors"), [
+            ("Status", "OK" if ok else ("PAUSED" if stopped else "ERROR")),
+            ("Files", f"{shared['files_done']:,} / {len(file_entries):,}"),
+            ("Compressed", fmt_size(done_snap)),
+            ("Extracted", fmt_size(shared["out"])),
+            ("Final Ratio", f"{ratio:.4f}x" if done_snap else "N/A"),
+            ("Time", fmt_duration(elapsed)),
+            ("Speed", f"{fmt_size(speed)}/s"),
+            ("Saved to", str(output_dir)[:38]),
+        ])
+        if not ok and not stopped:
+            sys.exit(1)
+    finally:
+        try:
+            archive.close()
+        except Exception:
+            pass
+        rf.close()
 
 
 # ─── CLI Entrypoint ───────────────────────────────────────────────────────────
@@ -1687,6 +2274,9 @@ def main() -> None:
         log_msg(f"[*] Detected {probe['type'].upper()} ({sz_txt}, {r_txt})", "info", args.quiet)
 
     if args.info:
+        if probe["type"] == "7z":
+            extract_7z_stream(probe, output_dir, args.skip_existing, workers, max_retries, args.quiet, info_only=True)
+            return
         if probe["type"] != "zip":
             log_msg("[WARN] --info only works for ZIP. RAR has no unified central index.", "warn", args.quiet)
             emit_json({"type": "done", "status": "ok", "code": 0, "files_done": 0, "files_total": 0,
@@ -1751,6 +2341,8 @@ def main() -> None:
 
     if probe["type"] == "zip" and not args.force_stream:
         extract_zip_index_stream(probe, output_dir, args.skip_existing, workers, max_retries, args.quiet)
+    elif probe["type"] == "7z" and not args.force_stream:
+        extract_7z_stream(probe, output_dir, args.skip_existing, workers, max_retries, args.quiet)
     else:
         bsdtar = find_bsdtar()
         if not bsdtar:

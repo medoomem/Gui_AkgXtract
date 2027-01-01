@@ -344,12 +344,12 @@
 <body>
 <div class="app">
   <header class="titlebar">
-    <div class="brand" onmousedown="if(event.button===0) resizeWin(2)" ondblclick="apiCall('toggle_maximize')">
+    <div class="brand" onmousedown="if(event.button===0) resizeWin(2)">
       <div class="brand-icon">⬡</div>
       <span class="brand-name">AKGXTRACT</span>
       <span class="version-pill">v3.0</span>
     </div>
-    <div class="drag-spacer" onmousedown="if(event.button===0) resizeWin(2)" ondblclick="apiCall('toggle_maximize')"></div>
+    <div class="drag-spacer" onmousedown="if(event.button===0) resizeWin(2)"></div>
     <div class="title-right no-drag">
       <div id="modePill" class="mode-pill">
         <span class="dot"></span>
@@ -835,6 +835,7 @@
         $("fmtChip").classList.remove("hidden");
         setMode("running", `${fmt} · ${evt.workers}x`);
         $("statusMid").textContent = `Workers: ${evt.workers} active · ${rng}`;
+        $("statusLeft").textContent = `Streaming ${fmt} on the fly (zero temp file)`;
         break;
       }
       case "index":
@@ -905,7 +906,7 @@
           addLog("ok", `[OK] Finished ${evt.files_done || 0} files · ${fmtBytes(evt.extracted)} @ ${fmtSpeed(evt.speed_bps)}`);
         } else if (st === "paused") {
           setMode("paused", "PAUSED");
-          $("statusLeft").textContent = "Paused · .akg_resume saved";
+          $("statusLeft").textContent = evt.resumable ? "Paused · .akg_resume saved" : "Paused (no checkpoint for this format)";
         } else {
           setMode("error", `EXIT ${evt.code}`);
           $("statusLeft").textContent = "Finished with errors";
