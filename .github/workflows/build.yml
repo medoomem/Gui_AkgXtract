@@ -33,13 +33,19 @@ jobs:
       # -------------------------------------------------------------
       - name: Decode PFX Certificate
         shell: powershell
+        env:
+          CERTIFICATE_BASE64: ${{ secrets.CERTIFICATE_BASE64 }}
         run: |
-          $pfx_bytes = [System.Convert]::FromBase64String("${{ secrets.CERTIFICATE_BASE64 }}")
+          if ([string]::IsNullOrWhiteSpace($env:CERTIFICATE_BASE64)) {
+              Write-Error "Secret CERTIFICATE_BASE64 is empty or missing."
+              exit 1
+          }
+          $pfx_bytes = [System.Convert]::FromBase64String($env:CERTIFICATE_BASE64)
           $cert_path = "$env:RUNNER_TEMP\my_signature.pfx"
           [IO.File]::WriteAllBytes($cert_path, $pfx_bytes)
 
       # -------------------------------------------------------------
-      # 2. Compile CLI Backend with Nuitka (Folder Mode + Metadata + MSVC)
+      # 2. Compile CLI Backend with Nuitka (Folder Mode + MSVC)
       # -------------------------------------------------------------
       - name: Compile CLI Backend (akgxtract.exe)
         shell: powershell
@@ -50,9 +56,10 @@ jobs:
                            --output-dir=build_backend `
                            --output-filename=akgxtract.exe `
                            build2.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # -------------------------------------------------------------
-      # 3. Compile GUI Frontend with Nuitka (Folder Mode + Metadata + MSVC)
+      # 3. Compile GUI Frontend with Nuitka (Folder Mode + MSVC)
       # -------------------------------------------------------------
       - name: Compile GUI Frontend (guiextract.exe)
         shell: powershell
@@ -65,7 +72,6 @@ jobs:
               }
           }
 
-          # Prepare Nuitka flags using MSVC compiler
           $nuitkaArgs = @(
               "-m", "nuitka",
               "--standalone",
@@ -86,6 +92,7 @@ jobs:
 
           $nuitkaArgs += "gui.py"
           python @nuitkaArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # -------------------------------------------------------------
       # 4. Assemble Combined Directory Structure (dist/guiextract)
@@ -93,7 +100,7 @@ jobs:
       - name: Assemble Build Directory
         shell: powershell
         run: |
-          New-Item -ItemType Directory -Force -Path "dist\guiextract\backend"
+          New-Item -ItemType Directory -Force -Path "dist\guiextract\backend" | Out-Null
 
           # Copy GUI files
           Copy-Item -Path "build_gui\gui.dist\*" -Destination "dist\guiextract\" -Recurse -Force
@@ -102,7 +109,7 @@ jobs:
           # Copy Backend files into backend/ subfolder
           Copy-Item -Path "build_backend\build2.dist\*" -Destination "dist\guiextract\backend\" -Recurse -Force
 
-          # Copy MSYS binaries and DLLs (curl.exe, bsdtar.exe, msys-*.dll) into backend/
+          # Copy MSYS binaries and DLLs (bsdtar.exe, msys-*.dll, etc.) into backend/
           if (Test-Path "Tools used") {
               Copy-Item -Path "Tools used\*" -Destination "dist\guiextract\backend\" -Recurse -Force
           }
@@ -112,12 +119,22 @@ jobs:
       # -------------------------------------------------------------
       - name: Code-Sign Primary Executables
         shell: powershell
+        env:
+          CERT_PASSWORD: ${{ secrets.CERT_PASSWORD }}
         run: |
-          $signtool = (Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Filter signtool.exe -Recurse | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).FullName
+          $signtool = (Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Filter signtool.exe -Recurse |
+              Where-Object { $_.FullName -match "\\x64\\" } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1).FullName
+
+          if (-not $signtool) {
+              Write-Error "x64 signtool.exe not found."
+              exit 1
+          }
           Write-Host "Using Signtool path: $signtool"
 
           $cert = "$env:RUNNER_TEMP\my_signature.pfx"
-          $pass = "${{ secrets.CERT_PASSWORD }}"
+          $pass = $env:CERT_PASSWORD
 
           $targets = @(
               "dist\guiextract\guiextract.exe",
@@ -128,8 +145,10 @@ jobs:
               if (Test-Path $file) {
                   Write-Host "Signing: $file"
                   & $signtool sign /f $cert /p $pass /fd SHA256 /tr http://timestamp.digicert.com /td sha256 /v "$file"
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               } else {
-                  Write-Host "[WARN] Executable to sign not found: $file"
+                  Write-Error "Executable to sign not found: $file"
+                  exit 1
               }
           }
 
@@ -141,23 +160,49 @@ jobs:
 
       - name: Build Inno Setup Installer
         shell: powershell
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
-          $tagVersion = "${{ github.ref_name }}".TrimStart('v')
+          $tagVersion = if ($env:GITHUB_REF -like "refs/tags/*") {
+              $env:GITHUB_REF_NAME.TrimStart('v')
+          } else {
+              "2.0.0"
+          }
+          Write-Host "Building installer version: $tagVersion"
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DMyAppVersion="$tagVersion" script.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # -------------------------------------------------------------
       # 7. Code-Sign the Inno Setup Output Installer
       # -------------------------------------------------------------
       - name: Code-Sign Installer EXE
         shell: powershell
+        env:
+          CERT_PASSWORD: ${{ secrets.CERT_PASSWORD }}
         run: |
-          $signtool = (Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Filter signtool.exe -Recurse | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).FullName
+          $signtool = (Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Filter signtool.exe -Recurse |
+              Where-Object { $_.FullName -match "\\x64\\" } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1).FullName
+
+          if (-not $signtool) {
+              Write-Error "x64 signtool.exe not found."
+              exit 1
+          }
+
           $cert = "$env:RUNNER_TEMP\my_signature.pfx"
-          $pass = "${{ secrets.CERT_PASSWORD }}"
+          $pass = $env:CERT_PASSWORD
 
           $setupExe = (Get-ChildItem -Path "Output" -Filter *.exe | Select-Object -First 1).FullName
+          if (-not $setupExe) {
+              Write-Error "No installer .exe found in Output\."
+              exit 1
+          }
+
           Write-Host "Signing Installer: $setupExe"
           & $signtool sign /f $cert /p $pass /fd SHA256 /tr http://timestamp.digicert.com /td sha256 /v "$setupExe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # -------------------------------------------------------------
       # 8. Create Portable ZIP Package
@@ -165,7 +210,8 @@ jobs:
       - name: Create Portable ZIP
         shell: powershell
         run: |
-          Compress-Archive -Path "dist\guiextract\*" -DestinationPath "Output\Gui_AkgXtract_Portable.zip"
+          New-Item -ItemType Directory -Force -Path "Output" | Out-Null
+          Compress-Archive -Path "dist\guiextract\*" -DestinationPath "Output\Gui_AkgXtract_Portable.zip" -Force
 
       # -------------------------------------------------------------
       # 9. Clean up Certificate
