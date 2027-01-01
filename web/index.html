@@ -409,7 +409,7 @@
         <div class="sec-hdr">Target Destination</div>
         <div class="card" style="margin-top:8px;">
           <div class="input-row">
-            <input id="outInput" class="field" type="text" placeholder="Output folder..." onchange="lastTargetDir=''; checkResume()" />
+            <input id="outInput" class="field" type="text" placeholder="Output folder..." onchange="lastTargetDir=''; checkResume(false)" />
             <button class="btn btn-browse" onclick="browseFolder()">Browse</button>
             <button class="btn btn-icon" title="Open Output Folder" onclick="openFolder()">↗</button>
           </div>
@@ -720,10 +720,10 @@
 
   function debouncedCheckResume() {
     clearTimeout(resumeTimer);
-    resumeTimer = setTimeout(checkResume, 260);
+    resumeTimer = setTimeout(() => checkResume(true), 260);
   }
 
-  async function checkResume() {
+  async function checkResume(autoFill = false) {
     const out = $("outInput").value.trim();
     const url = $("urlInput").value.trim();
     if (!url) {
@@ -732,9 +732,18 @@
       syncStartLabel();
       return;
     }
-    const info = await apiCall("check_resume", out, url);
+    const info = await apiCall("check_resume", out, url, !autoFill);
     if (info && info.exists) {
       hasResume = true;
+      if (autoFill && info.base_dir) {
+        $("outInput").value = info.base_dir;
+        if (typeof info.subfolder === "boolean") {
+          $("optSubfolder").checked = info.subfolder;
+        }
+      }
+      if (info.output_dir) {
+        lastTargetDir = info.output_dir;
+      }
       $("resumeChip").textContent = info.next_offset > 0
         ? `Resume · ${info.type} @ ${fmtBytes(info.next_offset)}`
         : `Resume · ${info.type} (${info.files} files done)`;
@@ -751,12 +760,12 @@
     if (res && res.text) {
       $("urlInput").value = res.text;
       addLog("info", "[ui] Pasted URL from clipboard.");
-      checkResume();
+      checkResume(true);
       return;
     }
     try {
       const t = (await navigator.clipboard.readText()).trim();
-      if (t) $("urlInput").value = t;
+      if (t) { $("urlInput").value = t; checkResume(true); }
     } catch {}
   }
 
@@ -764,7 +773,8 @@
     const res = await apiCall("browse_folder", $("outInput").value.trim());
     if (res && res.path) {
       $("outInput").value = res.path;
-      checkResume();
+      lastTargetDir = "";
+      checkResume(false);
     }
   }
   function openFolder() {
@@ -868,7 +878,7 @@
     switch (evt.type) {
       case "url_resolved":
         $("urlInput").value = evt.url || "";
-        checkResume();
+        checkResume(true);
         break;
       case "starting":
         $("statusMid").textContent = `Workers: ${evt.workers} · Initializing`;
@@ -958,7 +968,7 @@
           setMode("error", `EXIT ${evt.code}`);
           $("statusLeft").textContent = "Finished with errors";
         }
-        checkResume();
+        checkResume(false);
         break;
       }
     }
@@ -975,7 +985,8 @@
       $("statusRight").textContent = info.has_backend ? `backend/${info.exe_name}` : "backend missing";
       $("statusLeft").textContent = "Ready";
       addLog("info", `[*] AkgXtract v3 ready (${info.exe_name}, auto ${autoW} workers).`);
-      checkResume();
+      if (info.pruned > 0) addLog("info", `[*] Cleaned ${info.pruned} orphaned resume save(s) for deleted folders.`);
+      checkResume(true);
     } else {
       $("statusLeft").textContent = "Ready (browser preview)";
     }
