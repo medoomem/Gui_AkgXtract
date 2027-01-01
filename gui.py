@@ -52,6 +52,48 @@ def _norm_dir_str(path_str: str) -> str:
     return os.path.normcase(os.path.abspath(s))
 
 
+def _is_dir_alive(path_str: str) -> bool:
+    if not path_str:
+        return False
+    s = path_str[4:] if path_str.startswith("\\\\?\\") else path_str
+    if os.name == "nt":
+        drv = os.path.splitdrive(s)[0]
+        if drv and not os.path.isdir(drv + os.sep):
+            return True
+    if not os.path.isdir(s):
+        return False
+    try:
+        with os.scandir(s) as it:
+            return next(it, None) is not None
+    except Exception:
+        return True
+
+
+def prune_resumes(max_age_days: int = 30) -> int:
+    removed = 0
+    try:
+        import time
+        rdir = get_resume_dir()
+        if not rdir.exists():
+            return 0
+        cutoff = time.time() - (max_age_days * 86400)
+        for p in rdir.glob("*.json"):
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
+                    removed += 1
+                    continue
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if not _is_dir_alive(str(data.get("output_dir", ""))):
+                    p.unlink()
+                    removed += 1
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return removed
+
+
 def auto_workers() -> int:
     return max(4, min(12, (os.cpu_count() or 2) * 2))
 
@@ -356,7 +398,9 @@ class BridgeAPI:
         self._emit({"type": "log", "level": level, "msg": msg})
 
     def get_init_info(self) -> dict:
+        pruned = prune_resumes()
         return {
+            "pruned": pruned,
             "auto_workers": auto_workers(),
             "exe_name": os.path.basename(self._exe),
             "has_backend": os.path.exists(self._exe),
@@ -365,8 +409,9 @@ class BridgeAPI:
             "resume_dir": str(get_resume_dir()),
         }
 
-    def check_resume(self, out_dir: str, url: str = "") -> dict:
+    def check_resume(self, out_dir: str, url: str = "", respect_out: bool = False) -> dict:
         try:
+            prune_resumes()
             rdir = get_resume_dir()
             if not rdir.exists():
                 return {"exists": False}
@@ -384,18 +429,41 @@ class BridgeAPI:
                     ob = _base_url(str(data.get("orig_url_base", "")))
                     if url_b not in (ub, ob):
                         continue
-                    saved_out = _norm_dir_str(str(data.get("output_dir", "")))
-                    if base_out and saved_out:
-                        if not (saved_out == base_out or saved_out.startswith(base_out + os.sep)):
+
+                    out_str = str(data.get("output_dir", "") or "")
+                    arch_name = str(data.get("archive_name", "") or "")
+                    base_dir = str(data.get("base_dir", "") or "")
+                    sub_flag = data.get("subfolder")
+
+                    if not base_dir and out_str:
+                        op = Path(out_str)
+                        if arch_name and op.name.lower() == arch_name.lower():
+                            base_dir = str(op.parent)
+                            if sub_flag is None:
+                                sub_flag = True
+                        else:
+                            base_dir = out_str
+                            if sub_flag is None:
+                                sub_flag = False
+                    if sub_flag is None:
+                        sub_flag = False
+
+                    if respect_out and base_out:
+                        saved_out = _norm_dir_str(out_str)
+                        saved_base = _norm_dir_str(base_dir)
+                        if base_out not in (saved_out, saved_base):
                             continue
+
                     return {
                         "exists": True,
                         "type": str(data.get("type", "")).upper(),
-                        "name": str(data.get("archive_name", "")),
+                        "name": arch_name,
                         "next_offset": int(data.get("next_offset", 0)),
                         "files": int(data.get("files_done", data.get("files_seen", 0))),
                         "total_size": int(data.get("total_size", 0)),
-                        "output_dir": str(data.get("output_dir", "")),
+                        "output_dir": out_str,
+                        "base_dir": base_dir or out_str,
+                        "subfolder": bool(sub_flag),
                     }
                 except Exception:
                     continue

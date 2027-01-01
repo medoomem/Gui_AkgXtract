@@ -229,6 +229,8 @@ _RUN_META = {
     "orig_url_base": "",
     "archive_name": "",
     "output_dir": "",
+    "base_dir": "",
+    "subfolder": False,
 }
 
 _WIN_RESERVED = {
@@ -267,18 +269,43 @@ def get_resume_path(archive_id: str) -> Path:
     return get_resume_dir() / f"{archive_id}.json"
 
 
-def prune_old_resumes(max_age_days: int = 30) -> None:
+def _is_dir_alive(path_str: str) -> bool:
+    if not path_str:
+        return False
+    s = _strip_win_prefix(str(path_str))
+    if os.name == "nt":
+        drv = os.path.splitdrive(s)[0]
+        if drv and not os.path.isdir(drv + os.sep):
+            return True  # External/USB drive disconnected; keep resume safe
+    if not os.path.isdir(s):
+        return False
+    try:
+        with os.scandir(s) as it:
+            return next(it, None) is not None
+    except Exception:
+        return True
+
+
+def prune_old_resumes(max_age_days: int = 30) -> int:
+    removed = 0
     try:
         cutoff = time.time() - (max_age_days * 86400)
         for p in get_resume_dir().glob("*.json"):
             try:
                 if p.stat().st_mtime < cutoff:
                     p.unlink()
+                    removed += 1
+                    continue
+                data = json.loads(p.read_text(encoding="utf-8"))
+                out_dir = data.get("output_dir", "")
+                if not _is_dir_alive(out_dir):
+                    p.unlink()
+                    removed += 1
             except Exception:
                 pass
     except Exception:
         pass
-
+    return removed
 
 def _parse_cd_filename(cd_header: str) -> str:
     if not cd_header:
@@ -2440,6 +2467,8 @@ def main() -> None:
         "orig_url_base": _base_url(args.url),
         "archive_name": archive_name,
         "output_dir": _strip_win_prefix(str(output_dir.resolve())),
+        "base_dir": _strip_win_prefix(str(base_dir.resolve())),
+        "subfolder": bool(args.subfolder and not args.info),
     })
 
     eff_w = workers if (probe["supports_range"] and probe["size"] > 1024 * 1024) else 1
